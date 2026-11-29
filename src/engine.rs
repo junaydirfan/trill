@@ -160,11 +160,16 @@ impl Engine {
         self.send(cmd("skip_next"));
     }
 
-    /// Soloist loops the track natively for repeat-one (no reload gap).
+    /// Soloist loops the track natively for repeat-one (no reload gap). Its context repeat
+    /// stays off: trill owns the play order, and a repeat restored from an old session loops
+    /// the one-song context we play instead of taking the track we queue.
     pub fn set_repeat_track(&self, on: bool) {
         if self.is_soloist() {
             let mut v = cmd("set_repeat_track");
             v["enabled"] = on.into();
+            self.send(v);
+            let mut v = cmd("set_repeat_context");
+            v["enabled"] = false.into();
             self.send(v);
         }
     }
@@ -561,6 +566,16 @@ mod tests {
         assert!(matches!(a.parse(&ok)[..], [EngineEvent::Deactivated]));
         let other: Value = serde_json::from_str(r#"{"type":"command_result","command":"pause"}"#).unwrap();
         assert!(a.parse(&other).is_empty());
+    }
+
+    #[test]
+    fn repeat_keeps_soloist_context_repeat_off() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        Engine::Soloist { tx, pid: None }.set_repeat_track(true);
+        let sent: Vec<Value> = std::iter::from_fn(|| rx.try_recv().ok()).map(|m| serde_json::from_str(&m).unwrap()).collect();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0]["command"] == "set_repeat_track" && sent[0]["enabled"] == true);
+        assert!(sent[1]["command"] == "set_repeat_context" && sent[1]["enabled"] == false);
     }
 
     #[test]

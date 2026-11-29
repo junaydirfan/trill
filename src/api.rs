@@ -452,8 +452,17 @@ async fn metadata_chunk(session: Session, uris: Vec<String>) -> Res<HashMap<Stri
     Ok(ext_meta(&session, &uris, ExtensionKind::TRACK_V4)
         .await?
         .into_iter()
-        .filter_map(|(u, b)| PTrack::parse_from_bytes(&b).ok().map(|t| (u.clone(), track_row(&u, &t))))
+        .filter_map(|(u, b)| PTrack::parse_from_bytes(&b).ok().filter(playable).map(|t| (u.clone(), track_row(&u, &t))))
         .collect())
+}
+
+/// False for a song Spotify allows in no country and offers no other copy of (greyed out in
+/// its apps; a relinked song has one, and Soloist plays it under the uri we have). Soloist
+/// can't play one: it plays an autoplay song instead, or reverts to the last song paused
+/// when it was queued, so such songs are dropped like region-locked ones.
+fn playable(t: &PTrack) -> bool {
+    !t.alternative.is_empty()
+        || !t.restriction.iter().any(|r| r.catalogue.is_empty() && r.catalogue_str.is_empty() && r.has_countries_allowed() && r.countries_allowed().is_empty())
 }
 
 /// Where a song lives: its album (uri, "Album — Artist") or, with `artist`, its first
@@ -802,7 +811,7 @@ pub async fn context_rows(session: &Session, uri: &str, known: &[Row]) -> Res<Ve
 /// copy loads in the background. Tab-separated like the playlist cache; a header names the format.
 /// shortcut: files are never pruned (~3 KB per album, ~0.6 MB for 4k liked songs); add an
 /// age-based sweep if the folder ever gets big.
-const LIST_FORMAT: &str = "trill-list 1";
+const LIST_FORMAT: &str = "trill-list 2"; // 2: unplayable songs dropped
 
 fn list_path(dir: &std::path::Path, uri: &str) -> std::path::PathBuf {
     dir.join("lists").join(uri.replace([':', '/', '\\'], "_"))
@@ -1048,7 +1057,7 @@ async fn basic_search(session: &Session, q: &str) -> Res<Vec<Row>> {
 /// The tracks, then up to 10 albums and 10 artists, each in the order the tracks first name it.
 fn search_rows(tracks: &[(String, PTrack)]) -> Vec<Row> {
     let mut seen = std::collections::HashSet::new();
-    let mut rows: Vec<Row> = tracks.iter().map(|(u, t)| track_row(u, t)).collect();
+    let mut rows: Vec<Row> = tracks.iter().filter(|(_, t)| playable(t)).map(|(u, t)| track_row(u, t)).collect();
     let albums: Vec<Row> = tracks
         .iter()
         .filter_map(|(_, t)| Some((gid_uri("album", t.album.as_ref()?.gid())?, t.album.as_ref()?)))
@@ -1100,6 +1109,28 @@ pub async fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drops_songs_allowed_nowhere() {
+        use librespot_protocol::metadata::Restriction;
+        let mut t = PTrack::new();
+        assert!(playable(&t));
+        let mut some = Restriction::new();
+        some.set_countries_allowed("USCA".into());
+        t.restriction.push(some);
+        assert!(playable(&t));
+        let mut free_only = Restriction::new();
+        free_only.catalogue_str.push("free".into());
+        free_only.set_countries_allowed(String::new());
+        t.restriction.push(free_only);
+        assert!(playable(&t), "a restriction for another catalogue doesn't count");
+        let mut nowhere = Restriction::new();
+        nowhere.set_countries_allowed(String::new());
+        t.restriction.push(nowhere);
+        assert!(!playable(&t));
+        t.alternative.push(PTrack::new());
+        assert!(playable(&t), "relinked: Soloist plays the other copy");
+    }
 
     #[test]
     fn reads_station_tracks() {
