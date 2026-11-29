@@ -417,6 +417,7 @@ impl App {
         let user = session.username();
         let (shuffle, smart, sort) = (audio.shuffle, audio.smart, Sort::ALL[(audio.sort as usize).min(Sort::ALL.len() - 1)]);
         let repeat = [Repeat::Off, Repeat::All, Repeat::One][audio.repeat.min(2) as usize];
+        engine.set_repeat_track(repeat == Repeat::One);
         let (theme, tint) = (audio.theme, audio.tint.map(|c| (String::new(), Some(c))));
         let side = vec![
             SideItem { name: "♥ Liked Songs".into(), uri: format!("spotify:user:{user}:collection"), kind: SideKind::Liked, editable: false, pinned: false },
@@ -923,6 +924,7 @@ impl App {
 
     fn load(&mut self, row: Row) {
         self.pending_seek = None; // a resume belongs to the track it was set for
+        self.reload_at = None;
         self.seeked = None;
         if self.engine.is_soloist() && self.ahead.take().is_some() {
             // Burn the pre-queued track so it can't play later; `play` follows immediately.
@@ -1036,6 +1038,10 @@ impl App {
         self.engine.stop();
         self.playing = false;
         self.pos_ms = 0;
+        if self.engine.is_soloist() {
+            // Soloist has moved on (autoplay at the end of the list): play ours again on Space.
+            self.reload_at = Some(0);
+        }
     }
 
     fn toggle(&mut self) {
@@ -1214,6 +1220,9 @@ impl App {
                 self.check_resume();
             }
             EngineEvent::TrackChanged(row) => {
+                if self.reload_at.is_some() {
+                    return false; // not ours (autoplay or a stale snapshot); Space reloads ours
+                }
                 if let Some((want, _)) = &self.awaiting {
                     if *want == row.uri {
                         // No seek here: after a restart this is often the new Soloist's stale
