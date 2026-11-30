@@ -777,7 +777,9 @@ mod tests {
                     assert!(screen.contains(what), "{w}x{h} is missing {what}");
                 }
             }
-            assert!(screen.contains("acts as Enter"), "{w}x{h} is missing the remap");
+            // crossterm names keys per platform (Enter is "Return" on macOS).
+            let want = format!("acts as {}", crossterm::event::KeyCode::Enter);
+            assert!(screen.contains(&want), "{w}x{h} is missing {want}");
         }
     }
 }
