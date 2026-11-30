@@ -730,6 +730,7 @@ async fn run(cfg: Config) -> i32 {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(session, engine, saved_vol, web, tx, audio_settings, eq);
     app.eq_allowed = cfg.eq;
+    app.remap = cfg.remap.clone();
     app.private_shared = private_until;
     #[cfg(target_os = "linux")]
     {

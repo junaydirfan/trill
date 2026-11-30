@@ -299,6 +299,7 @@ soloist_ws =           # host:port of a Soloist you already run, instead of star
 eq = on                # off = don't run the EQ at all
 art = on               # off = no album art (and no terminal query)
 mouse = on             # off = no clicks or wheel; the terminal keeps its own selection
+remap =                # e.g. right:enter left:backspace — in the lists, a key acts as another
 ```
 </details>
 

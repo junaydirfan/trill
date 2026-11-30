@@ -12,17 +12,20 @@
 //! soloist_cache_mb = 200
 //! soloist_path =         # default: ~/.local/share/trill/soloist/soloist, then $PATH
 //! soloist_ws =           # host:port of an already-running Soloist daemon to use instead
+//! remap = right:enter left:backspace   # make one key act as another in the lists
 //! ```
 //!
 //! The Soloist API key is read from `$SOLOIST_API_KEY` or `~/.config/trill/soloist_api_key`.
 
 use std::{
+    collections::HashMap,
     env, fs,
     io::Write,
     path::PathBuf,
     sync::Mutex,
 };
 
+use crossterm::event::KeyCode;
 use librespot_playback::config::Bitrate;
 
 pub const SOLOIST_EXE: &str = if cfg!(windows) { "soloist.exe" } else { "soloist" };
@@ -51,6 +54,8 @@ pub struct Config {
     pub art: bool,
     /// Clicks and the wheel (default on; `mouse = off` keeps the terminal's own text selection).
     pub mouse: bool,
+    /// `remap = right:enter left:backspace`: in the lists, the first key acts as the second.
+    pub remap: HashMap<KeyCode, KeyCode>,
     pub cache_dir: PathBuf,
     pub config_dir: PathBuf,
 }
@@ -93,6 +98,7 @@ impl Config {
             eq: cfg!(target_os = "linux"), // PipeWire filter-chain; there is none on macOS
             art: true,
             mouse: true,
+            remap: HashMap::new(),
             cache_dir,
             config_dir,
         };
@@ -129,11 +135,45 @@ impl Config {
                 "soloist_cache_mb" => cfg.soloist_cache_mb = v.parse().unwrap_or(200),
                 "soloist_path" if !v.is_empty() => cfg.soloist_path = Some(PathBuf::from(v)),
                 "soloist_ws" if !v.is_empty() => cfg.soloist_ws = Some(v.to_string()),
+                "remap" => cfg.remap = parse_remap(v),
                 _ => {}
             }
         }
         cfg
     }
+}
+
+/// `right:enter left:backspace` -> {Right: Enter, Left: Backspace}; pairs that don't parse are skipped.
+fn parse_remap(v: &str) -> HashMap<KeyCode, KeyCode> {
+    v.split_whitespace()
+        .filter_map(|pair| {
+            let (from, to) = pair.split_once(':')?;
+            Some((parse_key(from)?, parse_key(to)?))
+        })
+        .collect()
+}
+
+fn parse_key(s: &str) -> Option<KeyCode> {
+    let mut chars = s.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        return Some(KeyCode::Char(c));
+    }
+    Some(match s.to_ascii_lowercase().as_str() {
+        "enter" => KeyCode::Enter,
+        "backspace" => KeyCode::Backspace,
+        "esc" => KeyCode::Esc,
+        "tab" => KeyCode::Tab,
+        "space" => KeyCode::Char(' '),
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "pageup" => KeyCode::PageUp,
+        "pagedown" => KeyCode::PageDown,
+        _ => return None,
+    })
 }
 
 impl Config {
@@ -241,6 +281,7 @@ mod tests {
             eq: false,
             art: false,
             mouse: false,
+            remap: HashMap::new(),
             cache_dir: dir.clone(),
             config_dir: dir.clone(),
         };
@@ -249,5 +290,14 @@ mod tests {
         fs::write(dir.join("soloist_api_key.txt"), "\u{feff}spak_test\r\n").unwrap();
         assert_eq!(cfg.soloist_api_key().as_deref(), Some("spak_test"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_remap() {
+        let m = parse_remap("right:enter Left:BackSpace x:space bogus:enter j");
+        assert_eq!(m.get(&KeyCode::Right), Some(&KeyCode::Enter));
+        assert_eq!(m.get(&KeyCode::Left), Some(&KeyCode::Backspace));
+        assert_eq!(m.get(&KeyCode::Char('x')), Some(&KeyCode::Char(' ')));
+        assert_eq!(m.len(), 3);
     }
 }
