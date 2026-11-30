@@ -142,7 +142,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let eq = app.eq_panel.map(|band| draw_eq(f, app, band));
     let chooser = draw_chooser(f, app);
     app.popup_area = chooser.or(eq).unwrap_or_default();
-    let popups = [eq, chooser, app.help_open.then(|| draw_help(f))];
+    let popups = [eq, chooser, app.help_open.then(|| draw_help(f, &app.remap))];
     // Terminal graphics (kitty placeholders in Ghostty at least) drop every image row that
     // anything else is drawn across, so a popup over the cover hides it whole instead.
     for (area, art) in [(art_area, &app.art), (info_img, &app.info_art)] {
@@ -624,10 +624,19 @@ fn help_lines(groups: &[(&str, &[(&str, &str)])]) -> Vec<Line<'static>> {
 }
 
 /// `?`: all the keys in a centred pane, two columns when there's room.
-fn draw_help(f: &mut Frame) -> Rect {
+fn draw_help(f: &mut Frame, remap: &std::collections::HashMap<crossterm::event::KeyCode, crossterm::event::KeyCode>) -> Rect {
     let area = f.area();
     let two = area.width >= 100;
-    let (left, right) = if two { (help_lines(&HELP[..2]), help_lines(&HELP[2..])) } else { (help_lines(&HELP), Vec::new()) };
+    let (mut left, mut right) = if two { (help_lines(&HELP[..2]), help_lines(&HELP[2..])) } else { (help_lines(&HELP), Vec::new()) };
+    // `remap =` from the config, listed last; sorted so the order doesn't shuffle between opens.
+    let mut pairs: Vec<(String, String)> = remap.iter().map(|(from, to)| (from.to_string(), format!("acts as {to}"))).collect();
+    pairs.sort();
+    if !pairs.is_empty() {
+        let pairs: Vec<(&str, &str)> = pairs.iter().map(|(k, w)| (k.as_str(), w.as_str())).collect();
+        let col = if two { &mut right } else { &mut left };
+        col.push(Line::from(""));
+        col.extend(help_lines(&[("Remapped (in the lists)", &pairs[..])]));
+    }
     let w = if two { 96 } else { 50 }.min(area.width.saturating_sub(2));
     let h = (left.len().max(right.len()) as u16 + 3).min(area.height.saturating_sub(2));
     let rect = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
@@ -758,15 +767,17 @@ mod tests {
 
     #[test]
     fn help_shows_every_key() {
-        for (w, h) in [(120, 40), (60, 40)] {
+        for (w, h) in [(120, 40), (60, 44)] {
             let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
-            t.draw(|f| { super::draw_help(f); }).unwrap();
+            let remap = [(crossterm::event::KeyCode::Right, crossterm::event::KeyCode::Enter)].into();
+            t.draw(|f| { super::draw_help(f, &remap); }).unwrap();
             let screen: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
             for (_, keys) in super::HELP {
                 for (_, what) in keys {
                     assert!(screen.contains(what), "{w}x{h} is missing {what}");
                 }
             }
+            assert!(screen.contains("acts as Enter"), "{w}x{h} is missing the remap");
         }
     }
 }

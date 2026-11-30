@@ -389,6 +389,8 @@ pub struct App {
     last_click: Option<(Instant, usize)>,
     /// "Add to playlist" popup.
     pub chooser: Option<Chooser>,
+    /// From `remap =` in the config: in the lists, this key acts as that one.
+    pub remap: HashMap<KeyCode, KeyCode>,
     /// First `D` press: (track uri, when) — the second press within a few seconds removes.
     confirm_remove: Option<(String, Instant)>,
 }
@@ -518,6 +520,7 @@ impl App {
             popup_rows: (Rect::default(), 0),
             last_click: None,
             chooser: None,
+            remap: HashMap::new(),
             confirm_remove: None,
         }
     }
@@ -1804,6 +1807,8 @@ impl App {
             self.on_input_key(k);
             return;
         }
+        // Only here, so typing in search and the EQ/chooser/lyrics panels keep their own keys.
+        let k = KeyEvent { code: self.remap.get(&k.code).copied().unwrap_or(k.code), ..k };
         match k.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Tab | KeyCode::BackTab => {
