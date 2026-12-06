@@ -1,6 +1,7 @@
 //! Application state, key handling and playback queue logic.
 
 mod extras;
+mod remote;
 
 pub use extras::{Art, Chooser, LyricsSlot, LyricsState};
 
@@ -56,6 +57,12 @@ pub enum Msg {
     Recs { list: String, rows: Vec<Row> },
     /// The playlists (not already loaded) that hold the song "Add to playlist" is open for.
     Holding { track: String, playlists: Vec<String> },
+    /// Spotify Connect: the account's devices and what plays on them, on every change.
+    Devices(crate::devices::State),
+    /// The details of the song another device plays.
+    RemoteTrack(Row),
+    /// Moving playback to another device failed.
+    Transfer(Result<(), String>),
 }
 
 /// Put one of `recs` after every 3 entries of `order[from..]`; leftovers aren't used.
@@ -293,6 +300,15 @@ pub struct App {
     pub eq_panel: Option<usize>,
     /// `?`: the key help pane is open; any key closes it.
     pub help_open: bool,
+    /// `v` or a click on "vol": the volume slider is open.
+    pub vol_open: bool,
+    /// `d`: the device picker is open, with this device selected.
+    pub devices_open: Option<usize>,
+    /// Spotify Connect's view of the account's playback, and the task that keeps it current.
+    pub connect: crate::devices::State,
+    devices_task: Option<tokio::task::JoinHandle<()>>,
+    /// Soloist's Connect device id (empty without Soloist): playing there is playing here.
+    pub local_device: String,
     /// When to restart Soloist to apply a crossfade change (debounced).
     pub restart_at: Option<Instant>,
     /// End of the private session (unix seconds), shared with the relay that hides Soloist.
@@ -380,8 +396,10 @@ pub struct App {
     pub side_area: Rect,
     pub main_area: Rect,
     pub bar_area: Rect,
-    /// The ⇄ ↻ ⊘ icons on the now-playing line, clicked like their keys.
-    pub flag_areas: [Rect; 3],
+    /// The device, "vol" and the ⇄ ↻ ⊘ icons on the now-playing line, clicked like their keys.
+    pub flag_areas: [Rect; 5],
+    /// The open volume slider's bar (for clicks and drags).
+    pub vol_bar: Rect,
     /// The open EQ panel or playlist picker: its whole box, and its list rows with their scroll.
     pub popup_area: Rect,
     pub popup_rows: (Rect, usize),
@@ -460,6 +478,11 @@ impl App {
             update: None,
             eq_panel: None,
             help_open: false,
+            vol_open: false,
+            devices_open: None,
+            connect: Default::default(),
+            devices_task: None,
+            local_device: String::new(),
             soloist_missing: None,
             restart_at: None,
             private_shared: Arc::default(),
@@ -516,7 +539,8 @@ impl App {
             side_area: Rect::default(),
             main_area: Rect::default(),
             bar_area: Rect::default(),
-            flag_areas: [Rect::default(); 3],
+            flag_areas: [Rect::default(); 5],
+            vol_bar: Rect::default(),
             popup_area: Rect::default(),
             popup_rows: (Rect::default(), 0),
             last_click: None,
@@ -840,6 +864,13 @@ impl App {
                     Err(e) => self.status = format!("Search failed: {e}"),
                 }
             }
+            Msg::Devices(st) => self.on_devices(st),
+            Msg::RemoteTrack(row) => self.on_remote_track(row),
+            Msg::Transfer(res) => {
+                if let Err(e) = res {
+                    self.status = format!("Couldn't move playback: {e}");
+                }
+            }
             other => self.on_extra_msg(other),
         }
     }
@@ -926,6 +957,9 @@ impl App {
     }
 
     fn load(&mut self, row: Row) {
+        if self.remote_play(&row) {
+            return;
+        }
         self.pending_seek = None; // a resume belongs to the track it was set for
         self.reload_at = None;
         self.seeked = None;
@@ -1001,6 +1035,9 @@ impl App {
     }
 
     fn next(&mut self, auto: bool) {
+        if !auto && self.remote_skip(true) {
+            return;
+        }
         if auto && self.sleep.as_ref().is_some_and(|s| s.until.is_none()) {
             // ended before the timer caught it: stop whatever Soloist moved on to
             self.stop();
@@ -1024,6 +1061,9 @@ impl App {
     }
 
     fn prev(&mut self) {
+        if self.remote_skip(false) {
+            return;
+        }
         if self.position_ms() > 3000 || self.order.is_empty() {
             self.seek_to(0);
             return;
@@ -1048,6 +1088,9 @@ impl App {
     }
 
     fn toggle(&mut self) {
+        if self.remote_toggle() {
+            return;
+        }
         if let Some(pos) = self.reload_at.take()
             && let Some(row) = self.now.clone()
         {
@@ -1105,6 +1148,9 @@ impl App {
     }
 
     fn seek_to(&mut self, ms: u32) {
+        if self.remote_seek(ms) {
+            return;
+        }
         self.pending_seek = None;
         if self.now.is_some() {
             self.engine.seek(ms);
@@ -1126,15 +1172,20 @@ impl App {
         self.seek_to(to as u32);
     }
 
+    /// The volume of the device playing (this computer unless another one is).
     pub fn volume_pct(&self) -> u32 {
-        self.vol
+        self.remote_volume_pct().unwrap_or(self.vol)
     }
 
     fn change_volume(&mut self, up: bool) {
-        self.set_volume(if up { self.vol + VOL_STEP } else { self.vol.saturating_sub(VOL_STEP) });
+        let v = self.volume_pct();
+        self.set_volume(if up { v + VOL_STEP } else { v.saturating_sub(VOL_STEP) });
     }
 
     fn set_volume(&mut self, pct: u32) {
+        if self.remote_volume(pct) {
+            return;
+        }
         self.vol = pct.min(100);
         self.vol_set_at = Instant::now();
         self.engine.set_volume(self.vol);
@@ -1165,6 +1216,7 @@ impl App {
     pub fn end_deadline(&self) -> Option<Instant> {
         let lead_ms = 8_000 + self.audio.crossfade_s * 1000; // crossfade starts earlier
         if !self.engine.is_soloist()
+            || self.remote().is_some()
             || !self.playing
             || self.awaiting.is_some()
             || self.ahead.is_some()
@@ -1199,6 +1251,21 @@ impl App {
 
     /// Returns true if the UI needs a redraw.
     pub fn on_engine(&mut self, ev: EngineEvent) -> bool {
+        // Playing on another device: Soloist only reports its own idle state meanwhile.
+        if self.remote().is_some()
+            && matches!(
+                ev,
+                EngineEvent::Position { .. }
+                    | EngineEvent::TrackChanged(_)
+                    | EngineEvent::Idle
+                    | EngineEvent::Stopped
+                    | EngineEvent::Ended
+                    | EngineEvent::Unavailable
+                    | EngineEvent::PreloadNext
+            )
+        {
+            return false;
+        }
         if let Some((_, at)) = &self.awaiting
             && at.elapsed().as_secs() >= 10
         {
@@ -1474,7 +1541,7 @@ impl App {
             }
             Remote::Pause | Remote::Stop => {
                 if self.playing {
-                    self.engine.pause()
+                    self.toggle()
                 }
             }
             Remote::Next => self.next(false),
@@ -1497,6 +1564,9 @@ impl App {
 
     /// `s`: shuffle off → on → smart → off.
     fn toggle_shuffle(&mut self) {
+        if self.remote_shuffle() {
+            return;
+        }
         match (self.shuffle, self.smart) {
             (false, _) => self.set_shuffle(true, false),
             (true, false) => self.set_shuffle(true, true),
@@ -1557,13 +1627,12 @@ impl App {
 
     fn enqueue(&mut self) {
         let Some(i) = self.view.state.selected() else { return };
-        if let Some(r) = self.view.rows.get(i)
-            && r.kind == Kind::Track
-        {
-            self.queue.push_back(r.clone());
-            self.status = format!("Queued: {} ({} in queue)", r.title, self.queue.len());
-            self.view.state.select(Some((i + 1).min(self.view.rows.len().saturating_sub(1))));
+        let Some(r) = self.view.rows.get(i).filter(|r| r.kind == Kind::Track).cloned() else { return };
+        if !self.remote_enqueue(&r) {
+            self.status = format!("Queued: {} ({} in queue)", r.title, self.queue.len() + 1);
+            self.queue.push_back(r);
         }
+        self.view.state.select(Some((i + 1).min(self.view.rows.len().saturating_sub(1))));
     }
 
     fn move_sel(&mut self, delta: isize) {
@@ -1587,11 +1656,16 @@ impl App {
     /// so pointer moves (sent on every motion while mouse capture is on) cost no frame.
     pub fn on_mouse(&mut self, m: MouseEvent) -> bool {
         let pos = (m.column, m.row);
-        let modal = self.help_open || self.eq_panel.is_some() || self.chooser.is_some();
+        let modal = self.help_open || self.eq_panel.is_some() || self.chooser.is_some() || self.vol_open || self.devices_open.is_some();
         match m.kind {
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 if self.help_open {
                     return false;
+                }
+                // the wheel over "vol" turns the volume, slider open or not
+                if !modal && self.flag_areas[1].contains(pos.into()) {
+                    self.change_volume(m.kind == MouseEventKind::ScrollUp);
+                    return true;
                 }
                 if !modal && self.focus != Focus::Input {
                     if self.side_area.contains(pos.into()) {
@@ -1608,15 +1682,23 @@ impl App {
                 if self.help_open {
                     self.help_open = false;
                 } else if modal && !self.popup_area.contains(pos.into()) {
-                    // a click outside the EQ panel or playlist picker closes it, like Esc
+                    // a click outside a popup closes it, like Esc
                     self.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                } else if self.vol_open {
+                    return self.vol_from_x(pos);
                 } else if modal {
                     let len = match &self.chooser {
                         Some(c) => c.matches(self).len(),
+                        None if self.devices_open.is_some() => self.connect.devices.len(),
                         None => BANDS.len(),
                     };
                     let Some(i) = popup_row(self.popup_rows, len, pos) else { return false };
-                    if self.eq_panel.is_some() {
+                    if self.devices_open.is_some() {
+                        self.devices_open = Some(i);
+                        if self.double_click(i) {
+                            self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                        }
+                    } else if self.eq_panel.is_some() {
                         self.eq_panel = Some(i);
                     } else {
                         if let Some(c) = self.chooser.as_mut() {
@@ -1647,12 +1729,27 @@ impl App {
                     let ms = (pos.0 - self.bar_area.x) as u64 * len as u64 / self.bar_area.width as u64;
                     self.seek_to(ms as u32);
                 } else if let Some(i) = self.flag_areas.iter().position(|r| r.contains(pos.into())) {
-                    self.on_key(KeyEvent::new(KeyCode::Char(['s', 'r', 'I'][i]), KeyModifiers::NONE));
+                    self.on_key(KeyEvent::new(KeyCode::Char(['d', 'v', 's', 'r', 'I'][i]), KeyModifiers::NONE));
                 } else {
                     return false;
                 }
             }
+            MouseEventKind::Drag(MouseButton::Left) if self.vol_open => return self.vol_from_x(pos),
             _ => return false,
+        }
+        true
+    }
+
+    /// A click or drag on the open volume slider: the bar's left end is 0%, its right end 100%.
+    fn vol_from_x(&mut self, (x, y): (u16, u16)) -> bool {
+        let bar = self.vol_bar;
+        // a drag may wander off the bar's row or past its ends; only the column counts
+        if bar.width < 2 || y.abs_diff(bar.y) > 1 {
+            return false;
+        }
+        let pct = vol_at(bar, x);
+        if pct != self.vol {
+            self.set_volume(pct);
         }
         true
     }
@@ -1773,7 +1870,8 @@ impl App {
         self.vol_set_at = now; // Soloist echoes the fade; that's not the user changing the volume
         if now + Duration::from_millis(20) >= end {
             self.finish_sleep();
-        } else if self.playing && now + SLEEP_FADE >= end {
+        } else if self.playing && now + SLEEP_FADE >= end && self.remote().is_none() {
+            // shortcut: no fade on another device (it would take a volume command a second); it just pauses
             let left = (end - now).as_secs_f32() / SLEEP_FADE.as_secs_f32();
             self.engine.set_volume((self.vol as f32 * left).round() as u32);
         }
@@ -1781,7 +1879,7 @@ impl App {
 
     fn finish_sleep(&mut self) {
         self.sleep = None;
-        if self.playing {
+        if self.playing && !self.remote_toggle() {
             self.engine.pause();
         }
         self.engine.set_volume(self.vol);
@@ -1807,6 +1905,20 @@ impl App {
         }
         if self.chooser.is_some() {
             self.on_chooser_key(k);
+            return;
+        }
+        if let Some(sel) = self.devices_open {
+            self.on_devices_key(sel, k);
+            return;
+        }
+        if self.vol_open {
+            match k.code {
+                KeyCode::Up | KeyCode::Right | KeyCode::Char('k' | 'l' | '+' | '=') => self.change_volume(true),
+                KeyCode::Down | KeyCode::Left | KeyCode::Char('j' | 'h' | '-' | '_') => self.change_volume(false),
+                KeyCode::Char('0') => self.set_volume(0),
+                KeyCode::Char(' ') => self.toggle(),
+                _ => self.vol_open = false, // Esc, v, or any other key closes it
+            }
             return;
         }
         if self.lyrics_open && self.focus != Focus::Input && self.on_lyrics_key(k) {
@@ -1872,6 +1984,8 @@ impl App {
             KeyCode::Left | KeyCode::Char(',') => self.seek_by(-(SEEK_MS as i64)),
             KeyCode::Char('+') | KeyCode::Char('=') => self.change_volume(true),
             KeyCode::Char('-') | KeyCode::Char('_') => self.change_volume(false),
+            KeyCode::Char('v') => self.vol_open = true,
+            KeyCode::Char('d') => self.open_devices(),
             KeyCode::Char('a') => self.enqueue(),
             KeyCode::Char('s') => self.toggle_shuffle(),
             KeyCode::Char('o') => self.cycle_sort(false),
@@ -1890,6 +2004,7 @@ impl App {
             }
             KeyCode::Char('E') => self.eq_panel = Some(0),
             KeyCode::Char('x') => self.cycle_crossfade(),
+            KeyCode::Char('r') if self.remote_repeat() => {}
             KeyCode::Char('r') => {
                 self.repeat = match self.repeat {
                     Repeat::Off => Repeat::All,
@@ -1945,6 +2060,13 @@ fn row_at(area: Rect, top: u16, offset: usize, len: usize, (x, y): (u16, u16)) -
     (i < len).then_some(i)
 }
 
+/// The volume at column `x` of the slider `bar` (at least 2 wide): 0% at its left end, 100%
+/// at its right end, clamped past them.
+fn vol_at(bar: Rect, x: u16) -> u32 {
+    let at = x.clamp(bar.x, bar.right() - 1) - bar.x;
+    (at as u32 * 100 + (bar.width as u32 - 1) / 2) / (bar.width as u32 - 1)
+}
+
 /// The row under `pos` in a popup's list (no border), given its area and scroll offset.
 fn popup_row((area, offset): (Rect, usize), len: usize, pos: (u16, u16)) -> Option<usize> {
     let i = offset + pos.1.checked_sub(area.y)? as usize;
@@ -1954,6 +2076,15 @@ fn popup_row((area, offset): (Rect, usize), len: usize, pos: (u16, u16)) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_slider_maps_columns() {
+        let bar = Rect::new(10, 5, 21, 1); // columns 10..=30
+        assert_eq!(vol_at(bar, 10), 0);
+        assert_eq!(vol_at(bar, 30), 100);
+        assert_eq!(vol_at(bar, 20), 50);
+        assert_eq!((vol_at(bar, 0), vol_at(bar, 99)), (0, 100), "dragged past the ends");
+    }
 
     #[test]
     fn popup_clicks_map_to_rows() {

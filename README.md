@@ -142,6 +142,7 @@ To update: `cargo install trill` again, or `git pull` and build again. `cargo in
 - **Edit as you listen:** like, save and follow (`f`), add to and remove from playlists (`A`, ✓ shows where it already is), remove from the open playlist (`D D`). Safe against edits made on your phone meanwhile.
 - **Queue** (`a`, `c`): songs you add play next and show `≡` in every list until they play; `D D` in the queue takes one out.
 - **Private session** (`I`): Spotify's own, for your whole account. On Linux it also hides the song from Discord.
+- **Devices** (`d`): see every Spotify Connect device and move playback to one. While something else plays (your phone, a TV), trill shows it and its keys steer it: play/pause, skip, seek, volume, shuffle, repeat and the queue. Playing a song from a playlist, album, artist or Liked Songs plays it there with the rest of that list.
 - **Desktop:** MPRIS on Linux (KDE's media widget, the lock screen, media keys, `playerctl`, KDE Connect), Now Playing on macOS, and your phone through Spotify Connect.
 - **Themes** (`t`), including `cover`, which takes its colour from the album art. **The mouse** works too.
 - **Remembers you:** volume, EQ, crossfade, shuffle, repeat, sorts, theme and searches come back next time.
@@ -247,7 +248,7 @@ When a song ends, Soloist would play its own autoplay pick. To prevent that, tri
 | `Space` | play / pause | | `s` | shuffle ⇄: off → on → smart ⇄✦ |
 | `n` / `p` | next / previous | | `r` | repeat ↻: off → all → one ↻1 |
 | `←→` or `,` `.` | seek ±10 s | | `x` | crossfade off / 3 / 5 / 8 / 12 s |
-| `+` / `-` | volume ±5% | | `z` | sleep timer: 15 / 30 / 45 / 60 / 90 min, end of song, off |
+| `+` / `-` `v` | volume ±5% · volume slider | | `z` | sleep timer: 15 / 30 / 45 / 60 / 90 min, end of song, off |
 | `a` | add to queue | | `/` | search (`↑↓` past searches) |
 | `c` | show the queue | | `F` | find in this list |
 | `w` | jump to the playing song | | `o` / `O` | sort this list: next / previous order |
@@ -256,9 +257,9 @@ When a song ends, Soloist would play its own autoplay pick. To prevent that, tri
 | `i` | album art on / off | | `e` / `E` | next EQ preset / EQ panel |
 | `t` | next colour theme | | `I` | private session ⊘ on / off |
 | `y` / `Y` | copy the link of the highlighted item / the open list | | `?` | every key |
-| `q` `Ctrl-C` | quit (pauses first, so Spotify and Discord stop showing the song) | | | |
+| `q` `Ctrl-C` | quit (pauses first, so Spotify and Discord stop showing the song) | | `d` | devices: play on your phone, TV or another computer |
 
-**Mouse:** click a sidebar entry to open it, a song to select it, double-click to play, click the progress bar or a line of synced lyrics to seek, and scroll the pane under the pointer. Click ⇄, ↻ or ⊘ to toggle them. In the playlist picker and the EQ panel, click to pick; a click outside closes them. To select text, hold `Shift` while dragging (`Option` in iTerm2, `Fn` in Apple's Terminal), or set `mouse = off`.
+**Mouse:** click a sidebar entry to open it, a song to select it, double-click to play, click the progress bar or a line of synced lyrics to seek, and scroll the pane under the pointer. Click ⇄, ↻ or ⊘ to toggle them. Click `devices` to pick where it plays, `vol` for a volume slider (click or drag it, or use the wheel); the wheel over `vol` turns the volume too. In the playlist picker and the EQ panel, click to pick; a click outside closes them. To select text, hold `Shift` while dragging (`Option` in iTerm2, `Fn` in Apple's Terminal), or set `mouse = off`.
 </details>
 
 ## Details

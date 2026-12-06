@@ -141,8 +141,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.popup_rows = (Rect::default(), 0);
     let eq = app.eq_panel.map(|band| draw_eq(f, app, band));
     let chooser = draw_chooser(f, app);
-    app.popup_area = chooser.or(eq).unwrap_or_default();
-    let popups = [eq, chooser, app.help_open.then(|| draw_help(f, &app.remap))];
+    let vol = app.vol_open.then(|| draw_volume(f, app));
+    let devices = app.devices_open.map(|sel| draw_devices(f, app, sel));
+    app.popup_area = chooser.or(eq).or(vol).or(devices).unwrap_or_default();
+    let popups = [eq, chooser, vol, devices, app.help_open.then(|| draw_help(f, &app.remap))];
     // Terminal graphics (kitty placeholders in Ghostty at least) drop every image row that
     // anything else is drawn across, so a popup over the cover hides it whole instead.
     for (area, art) in [(art_area, &app.art), (info_img, &app.info_art)] {
@@ -406,22 +408,33 @@ fn now_flags(app: &App) -> Line<'static> {
     if !app.queue.is_empty() {
         s.push(Span::styled(format!("queue {}  ", app.queue.len()), info));
     }
+    // where it plays: lit while that's another device, as Spotify's own apps do
+    s.push(match app.remote() {
+        Some(id) => Span::styled(format!("on {}  ", app.device_name(id)), Style::new().fg(accent()).bold()),
+        None => Span::styled("devices  ", info),
+    });
     s.push(Span::styled(format!("vol {}%  ", app.volume_pct()), info));
     // on: a solid accent pill; off: the same cell, dim, so nothing shifts when it toggles
     let flag = |lit: bool, icon: &str| {
         let style = if lit { Style::new().fg(Color::Black).bg(accent()).bold() } else { Style::new().fg(Color::DarkGray) };
         Span::styled(format!(" {icon} "), style)
     };
-    s.push(flag(app.shuffle, if app.shuffle && app.smart { "⇄✦" } else { "⇄" }));
-    s.push(flag(app.repeat != Repeat::Off, if app.repeat == Repeat::One { "↻1" } else { "↻" }));
+    // another device shuffles and repeats by its own settings (no smart shuffle there)
+    let (shuffle, smart, repeat) = match app.remote() {
+        Some(_) => (app.connect.shuffle, false, app.remote_repeat_mode()),
+        None => (app.shuffle, app.smart, app.repeat),
+    };
+    s.push(flag(shuffle, if shuffle && smart { "⇄✦" } else { "⇄" }));
+    s.push(flag(repeat != Repeat::Off, if repeat == Repeat::One { "↻1" } else { "↻" }));
     s.push(flag(app.private_on(), "⊘"));
     Line::from(s)
 }
 
-/// Where the last three spans of `flags` (the ⇄ ↻ ⊘ icons) land when right-aligned in `area`.
+/// Where the last five spans of `flags` (the device, "vol" and the ⇄ ↻ ⊘ icons) land when
+/// right-aligned in `area`.
 /// shortcut: none when the flags don't fit (narrow terminals); clicks there do nothing.
-fn flag_areas(flags: &Line, area: Rect) -> [Rect; 3] {
-    let mut out = [Rect::default(); 3];
+fn flag_areas(flags: &Line, area: Rect) -> [Rect; 5] {
+    let mut out = [Rect::default(); 5];
     if flags.width() <= area.width as usize {
         let mut x = area.right();
         for (r, s) in out.iter_mut().rev().zip(flags.spans.iter().rev()) {
@@ -431,6 +444,78 @@ fn flag_areas(flags: &Line, area: Rect) -> [Rect; 3] {
         }
     }
     out
+}
+
+/// A solid bar `width` cells wide, filled to `ratio` with 1/8-cell precision; the gradient
+/// when `lit`, grey otherwise.
+fn bar_spans(width: usize, ratio: f64, lit: bool) -> Vec<Span<'static>> {
+    let eighths = (ratio.clamp(0.0, 1.0) * (width * 8) as f64) as usize;
+    let track = Color::Rgb(55, 55, 60);
+    let n = width.max(2) as f32 - 1.0;
+    let fill = |i: usize| if lit { grad(i as f32 / n) } else { Color::Rgb(120, 120, 120) };
+    (0..width)
+        .map(|i| match (eighths / 8).cmp(&i) {
+            std::cmp::Ordering::Greater => Span::styled("█", Style::new().fg(fill(i))),
+            std::cmp::Ordering::Equal if !eighths.is_multiple_of(8) => {
+                Span::styled(["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"][eighths % 8], Style::new().fg(fill(i)).bg(track))
+            }
+            _ => Span::styled(" ", Style::new().bg(track)),
+        })
+        .collect()
+}
+
+/// The volume slider: a small box just above "vol" on the now-playing line.
+fn draw_volume(f: &mut Frame, app: &mut App) -> Rect {
+    let area = f.area();
+    let anchor = app.flag_areas[1];
+    let w = 30.min(area.width);
+    // over "vol" when it was drawn, else bottom right (narrow terminals hide the flags)
+    let (right, bottom) = if anchor.width > 0 { (anchor.right(), anchor.y) } else { (area.right(), area.bottom().saturating_sub(3)) };
+    let rect = Rect { x: right.saturating_sub(w).max(area.x), y: bottom.saturating_sub(3).max(area.y), width: w, height: 3.min(area.height) };
+    f.render_widget(Clear, rect);
+    let blk = block("Volume", true).title_bottom(Line::from(" ←→ · wheel · drag ").dim().right_aligned());
+    let inner = blk.inner(rect);
+    f.render_widget(blk, rect);
+    let pct = format!(" {:>3}%", app.volume_pct());
+    let bar = inner.width.saturating_sub(pct.len() as u16 + 1);
+    app.vol_bar = Rect { x: inner.x + 1, width: bar, height: 1, ..inner };
+    let mut spans = vec![Span::raw(" ")];
+    spans.extend(bar_spans(bar as usize, app.volume_pct() as f64 / 100.0, true));
+    spans.push(Span::styled(pct, Style::new().fg(accent()).bold()));
+    f.render_widget(Paragraph::new(Line::from(spans)), inner);
+    rect
+}
+
+/// `d`: the account's Spotify Connect devices; ▶ marks the one playing.
+fn draw_devices(f: &mut Frame, app: &mut App, sel: usize) -> Rect {
+    let area = f.area();
+    let devs = &app.connect.devices;
+    let w = 48.min(area.width.saturating_sub(2));
+    let h = (devs.len().max(1) as u16 + 3).min(area.height.saturating_sub(2));
+    let rect = Rect { x: area.x + area.width.saturating_sub(w) / 2, y: area.y + area.height.saturating_sub(h) / 2, width: w, height: h };
+    f.render_widget(Clear, rect);
+    let blk = block("Play on", true);
+    let inner = blk.inner(rect);
+    f.render_widget(blk, rect);
+    let [list, help] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    let items: Vec<ListItem> = devs
+        .iter()
+        .map(|d| {
+            let here = if d.id == app.local_device { " · this computer" } else { "" };
+            ListItem::new(Line::from(vec![
+                Span::styled(if d.id == app.connect.active { " ▶ " } else { "   " }, Style::new().fg(accent())),
+                Span::raw(d.name.clone()),
+                Span::styled(format!("  {}{here}", d.kind), Style::new().dim()),
+            ]))
+        })
+        .collect();
+    let off = sel.saturating_sub((list.height as usize).saturating_sub(1));
+    let l = if devs.is_empty() { List::new(vec![ListItem::new(" Looking for devices…").dim()]) } else { List::new(items.into_iter().skip(off).collect::<Vec<_>>()) };
+    let mut st = ratatui::widgets::ListState::default().with_selected((!devs.is_empty()).then_some(sel - off));
+    f.render_stateful_widget(l.highlight_style(Style::new().fg(on_accent()).bg(accent())), list, &mut st);
+    app.popup_rows = (list, off);
+    f.render_widget(Paragraph::new(" ⏎ play there · Esc close").dim(), help);
+    rect
 }
 
 fn draw_now(f: &mut Frame, app: &mut App, now: Rect) {
@@ -461,22 +546,12 @@ fn draw_now(f: &mut Frame, app: &mut App, now: Rect) {
             f.render_widget(Paragraph::new(flags).right_aligned(), rt);
             let pos = app.position_ms().min(r.duration_ms);
             let ratio = if r.duration_ms > 0 { pos as f64 / r.duration_ms as f64 } else { 0.0 };
-            // " 1:23 ██████████▌░░░░░░░ 3:45 ": solid bar, 1/8-cell precision, gradient fill
+            // " 1:23 ██████████▌░░░░░░░ 3:45 "
             let (ta, tb) = (format!(" {} ", fmt_ms(pos)), format!(" {} ", fmt_ms(r.duration_ms)));
             let bar = (line2.width as usize).saturating_sub(ta.len() + tb.len());
             app.bar_area = Rect { x: line2.x + ta.len() as u16, width: bar as u16, ..line2 };
-            let eighths = (ratio.clamp(0.0, 1.0) * (bar * 8) as f64) as usize;
-            let track = Color::Rgb(55, 55, 60);
-            let n = bar.max(2) as f32 - 1.0;
-            let fill = |i: usize| if app.playing { grad(i as f32 / n) } else { Color::Rgb(120, 120, 120) };
             let mut spans = vec![Span::styled(ta, Style::new().dim())];
-            spans.extend((0..bar).map(|i| match (eighths / 8).cmp(&i) {
-                std::cmp::Ordering::Greater => Span::styled("█", Style::new().fg(fill(i))),
-                std::cmp::Ordering::Equal if !eighths.is_multiple_of(8) => {
-                    Span::styled(["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"][eighths % 8], Style::new().fg(fill(i)).bg(track))
-                }
-                _ => Span::styled(" ", Style::new().bg(track)),
-            }));
+            spans.extend(bar_spans(bar, ratio, app.playing));
             spans.push(Span::styled(tb, Style::new().dim()));
             f.render_widget(Paragraph::new(Line::from(spans)), line2);
         }
@@ -574,7 +649,7 @@ const HELP: [(&str, &[(&str, &str)]); 4] = [
         ("Space", "play / pause"),
         ("n  p", "next / previous"),
         ("← →  , .", "seek ±10 s"),
-        ("+  -", "volume ±5%"),
+        ("+ -  v  d", "volume ±5%, slider · devices"),
         ("s", "shuffle ⇄: off → on → smart ⇄✦"),
         ("r", "repeat ↻: off → all → one ↻1"),
         ("x", "crossfade off / 3 / 5 / 8 / 12 s"),
@@ -759,10 +834,11 @@ mod tests {
     #[test]
     fn flag_icons_are_clickable_where_drawn() {
         use super::{Line, Rect, Span};
-        let flags = Line::from(vec![Span::raw("vol 50%  "), Span::raw(" ⇄ "), Span::raw(" ↻1 "), Span::raw(" ⊘ ")]);
-        let [sh, rp, pv] = super::flag_areas(&flags, Rect::new(0, 3, 40, 1));
+        let flags = Line::from(vec![Span::raw("devices  "), Span::raw("vol 50%  "), Span::raw(" ⇄ "), Span::raw(" ↻1 "), Span::raw(" ⊘ ")]);
+        let [dev, vol, sh, rp, pv] = super::flag_areas(&flags, Rect::new(0, 3, 40, 1));
+        assert_eq!((dev.x, dev.width, vol.x, vol.width), (12, 9, 21, 9));
         assert_eq!((sh.x, sh.width, rp.x, rp.width, pv.x, pv.width, pv.y), (30, 3, 33, 4, 37, 3, 3));
-        assert_eq!(super::flag_areas(&flags, Rect::new(0, 3, 10, 1)), [Rect::default(); 3], "doesn't fit");
+        assert_eq!(super::flag_areas(&flags, Rect::new(0, 3, 10, 1)), [Rect::default(); 5], "doesn't fit");
     }
 
     #[test]
