@@ -13,6 +13,7 @@ mod app;
 mod audio;
 mod auth;
 mod config;
+mod devices;
 mod discover;
 mod engine;
 mod library;
@@ -737,6 +738,9 @@ async fn run(cfg: Config) -> i32 {
         app.relay_on = relay.is_some();
     }
     app.soloist_missing = cfg.soloist_missing();
+    if let Some(o) = soloist.as_ref() {
+        app.local_device = std::fs::read_to_string(o.data_dir.join(".device_id")).unwrap_or_default().trim().to_string();
+    }
     app.cache_dir = Some(cfg.cache_dir.clone());
     app.not_interested = discover::not_interested(&cfg.data_dir);
     app.data_dir = Some(cfg.data_dir.clone());
@@ -756,7 +760,10 @@ async fn run(cfg: Config) -> i32 {
                 app.open(list, title, false, false);
             }
         }
-        None => desktop = mpris::Mpris::new(remote_tx).await,
+        None => {
+            desktop = mpris::Mpris::new(remote_tx).await;
+            app.start_devices();
+        }
     }
 
     // Closing the terminal window (SIGHUP), `kill` (SIGTERM) or closing the Windows console
@@ -875,6 +882,7 @@ async fn run(cfg: Config) -> i32 {
                         player.set_session(s.clone());
                     }
                     app.session = s;
+                    app.start_devices();
                     app.status = "Reconnected.".into();
                 }
                 Ok(Err(e)) => app.status = format!("Reconnect failed: {e} (retrying)"),
