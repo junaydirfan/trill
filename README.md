@@ -97,6 +97,8 @@ Setting trill up on a second computer? Copy only `~/.config/trill/soloist_api_ke
 
 You only need Rust for this; the downloads above don't.
 
+**From crates.io:** `cargo install trill` on any of the three systems, once the requirements below for yours are installed. Running it again updates trill.
+
 - **Linux:** needs `rust`, `libpulse`, `openssl` and `pkgconf` (all already on CachyOS).
   ```bash
   git clone https://github.com/junaydirfan/trill && cd trill
@@ -104,10 +106,10 @@ You only need Rust for this; the downloads above don't.
   install -Dm755 target/release/trill ~/.local/bin/trill
   install -Dm644 assets/trill.desktop ~/.local/share/applications/trill.desktop   # optional: name and icon in KDE's media widget
   ```
-- **macOS:** `xcode-select --install`, Rust from https://rustup.rs, then `cargo install --git https://github.com/junaydirfan/trill`.
-- **Windows:** Rust from https://rustup.rs (its installer sets up the C++ build tools), a new window, then `cargo install --git https://github.com/junaydirfan/trill`.
+- **macOS:** `xcode-select --install`, Rust from https://rustup.rs, then `cargo install trill`.
+- **Windows:** Rust from https://rustup.rs (its installer sets up the C++ build tools), a new window, then `cargo install trill`.
 
-To update a build: `cargo install --git https://github.com/junaydirfan/trill --force`, or `git pull` and build again.
+To update: `cargo install trill` again, or `git pull` and build again. `cargo install --git https://github.com/junaydirfan/trill` builds the latest unreleased code.
 </details>
 
 ## Features
