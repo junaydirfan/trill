@@ -46,7 +46,13 @@ You need **Spotify Premium**. Each step happens once.
 mkdir -p ~/.local/bin && curl -fsSL https://github.com/junaydirfan/trill/releases/latest/download/trill-linux-x86_64.tar.gz | tar -xz -C ~/.local/bin
 ```
 
-**macOS** (Apple Silicon), then open a new Terminal window:
+**macOS** (Apple Silicon), with [Homebrew](https://brew.sh):
+
+```bash
+brew install junaydirfan/tap/trill
+```
+
+Or without Homebrew, then open a new Terminal window:
 
 ```bash
 mkdir -p ~/.local/bin && curl -fsSL https://github.com/junaydirfan/trill/releases/latest/download/trill-macos-arm64.tar.gz | tar -xz -C ~/.local/bin
@@ -76,7 +82,7 @@ On Windows: `New-Item -Force -ItemType File $HOME\.config\trill\soloist_api_key;
 
 **4. Pair and play.** Run `trill --pair`, open Spotify on your phone (same Wi-Fi), tap the devices icon and pick **trill**. Then run **`trill`**. Your browser opens once to log in; after that it starts straight away. Press `?` for every key.
 
-**Updating:** `trill --update` gets the latest release; your login, key, pairing and settings stay. trill also mentions a new release at the bottom right, once a day at most. Spotify's Soloist builds last 90 days: when trill says yours has expired, run `trill --update-soloist` again.
+**Updating:** `trill --update` gets the latest release (`brew upgrade trill` if Homebrew installed it); your login, key, pairing and settings stay. trill also mentions a new release at the bottom right, once a day at most. Spotify's Soloist builds last 90 days: when trill says yours has expired, run `trill --update-soloist` again.
 
 <details>
 <summary><strong>If something doesn't work</strong></summary>
