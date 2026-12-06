@@ -2,7 +2,13 @@
 name = "trill"
 version = "0.7.3"
 edition = "2024"
-description = "Lean terminal Spotify player for CachyOS"
+description = "Lean terminal Spotify client: Spotify's own player, small and quiet when idle"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/junaydirfan/trill"
+readme = "README.md"
+keywords = ["spotify", "tui", "terminal", "music", "player"]
+categories = ["command-line-utilities", "multimedia::audio"]
+exclude = ["assets/readme", "assets/screenshots", ".github"]
 
 [dependencies]
 librespot-core = { version = "0.8", default-features = false, features = ["native-tls"] }
