@@ -63,3 +63,42 @@ jobs:
           # whichever job gets here first creates the release; the others just upload
           gh release create "$GITHUB_REF_NAME" --generate-notes 2>/dev/null || true
           gh release upload "$GITHUB_REF_NAME" "${{ matrix.asset }}" --clobber
+
+  # After a tag's builds are uploaded: publish to crates.io and point the Homebrew formula at the new macOS build.
+  crates:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # crates.io trusted publishing, no stored token
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y libpulse-dev pkg-config libssl-dev
+      - run: rustup update stable && rustup default stable
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  homebrew:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - name: Update junaydirfan/homebrew-tap
+        if: env.TAP_TOKEN != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          asset=trill-macos-arm64.tar.gz
+          gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" -p "$asset"
+          sha=$(sha256sum "$asset" | cut -d' ' -f1)
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$asset"
+          git clone -q "https://x-access-token:$TAP_TOKEN@github.com/junaydirfan/homebrew-tap" tap && cd tap
+          sed -i -E "s|^  url \".*\"|  url \"$url\"|; s|^  sha256 \".*\"|  sha256 \"$sha\"|" Formula/trill.rb
+          git diff --quiet && exit 0 # already up to date (a re-run)
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qam "trill ${GITHUB_REF_NAME#v}"
+          git push -q
