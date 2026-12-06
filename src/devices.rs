@@ -28,6 +28,14 @@ pub struct Device {
     pub volume: u32,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Upcoming {
+    pub uri: String,
+    pub title: String,
+    /// Added to the queue (rather than next in the list).
+    pub queued: bool,
+}
+
 /// What Spotify last said about the account's playback.
 #[derive(Clone, Debug, Default)]
 pub struct State {
@@ -35,6 +43,10 @@ pub struct State {
     /// The device playing (empty: none is).
     pub active: String,
     pub track: String,
+    /// The list it plays from ("spotify:playlist:…"; a song's own uri when it plays alone).
+    pub context: String,
+    /// What Spotify plays next: queued songs first, then the rest of the list.
+    pub next: Vec<Upcoming>,
     pub paused: bool,
     /// Position when this state arrived (`at`).
     pub pos_ms: u32,
@@ -71,6 +83,14 @@ impl State {
             devices,
             active: c.active_device_id.clone(),
             track: p.track.uri.clone(),
+            context: p.context_uri.clone(),
+            next: p
+                .next_tracks
+                .iter()
+                .filter(|t| t.uri.starts_with("spotify:track:"))
+                .take(100)
+                .map(|t| Upcoming { uri: t.uri.clone(), title: t.metadata.get("title").cloned().unwrap_or_default(), queued: t.provider == "queue" })
+                .collect(),
             paused,
             pos_ms: (p.position_as_of_timestamp + ran).clamp(0, u32::MAX as i64) as u32,
             at: Some(Instant::now()),
@@ -154,18 +174,41 @@ pub fn command(endpoint: &str, mut fields: Value) -> Value {
     json!({ "command": fields })
 }
 
+/// How a list is played: Spotify's name for its sort order, and shuffle and repeat.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlayOpts {
+    pub sort: Option<&'static str>,
+    pub shuffle: bool,
+    pub repeat_context: bool,
+    pub repeat_track: bool,
+}
+
 /// Play `track` on a device: inside `context` (a playlist, album, artist or Liked Songs) when
-/// given, so the device carries on with the rest of it, else on its own.
-pub fn play(context: Option<&str>, track: &str) -> Value {
+/// given, so the device carries on with the rest of it, else on its own. Shuffle and repeat
+/// are always sent: Spotify otherwise brings back what that list had last time.
+pub fn play(context: Option<&str>, track: &str, o: PlayOpts) -> Value {
     let ctx = context.unwrap_or(track);
+    let metadata = match o.sort {
+        Some(s) if context.is_some() => json!({ "sorting.criteria": s }),
+        _ => json!({}),
+    };
     command(
         "play",
         json!({
-            "context": { "uri": ctx, "url": format!("context://{ctx}"), "metadata": {} },
+            "context": { "uri": ctx, "url": format!("context://{ctx}"), "metadata": metadata },
             "play_origin": { "feature_identifier": "trill" },
-            "options": { "skip_to": { "track_uri": track }, "license": "on-demand", "player_options_override": {} },
+            "options": {
+                "skip_to": { "track_uri": track },
+                "license": "on-demand",
+                "player_options_override": { "shuffling_context": o.shuffle, "repeating_context": o.repeat_context, "repeating_track": o.repeat_track },
+            },
         }),
     )
+}
+
+/// Whether Spotify plays `context` as a list (not one song on its own, nor nothing).
+pub fn is_list(context: &str) -> bool {
+    !context.is_empty() && !context.starts_with("spotify:track:")
 }
 
 /// Send `cmds` (from `command`) to device `to`, one after the other.
@@ -228,19 +271,31 @@ mod tests {
         }
         let p = c.player_state.mut_or_insert_default();
         p.track.mut_or_insert_default().uri = "spotify:track:x".into();
+        for (uri, provider) in [("spotify:track:q", "queue"), ("spotify:delimiter", "context"), ("spotify:track:n", "context")] {
+            let mut t = librespot_protocol::player::ProvidedTrack::new();
+            (t.uri, t.provider) = (uri.into(), provider.into());
+            p.next_tracks.push(t);
+        }
         (p.is_playing, p.is_paused, p.position_as_of_timestamp, p.timestamp, p.duration) = (true, true, 42_000, 1, 200_000);
         let s = State::from_cluster(&c);
         assert_eq!(s.devices.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Den TV", "phone"], "hidden ones left out, sorted");
         assert_eq!((s.active.as_str(), s.track.as_str(), s.paused, s.pos_ms, s.duration_ms), ("tv", "spotify:track:x", true, 42_000, 200_000));
         assert_eq!(s.devices[0].volume, 50);
+        assert_eq!(s.next.iter().map(|u| (u.uri.as_str(), u.queued)).collect::<Vec<_>>(), [("spotify:track:q", true), ("spotify:track:n", false)]);
     }
 
     #[test]
     fn play_command_carries_context_and_track() {
-        let v = play(Some("spotify:album:a"), "spotify:track:t");
+        let o = PlayOpts { sort: Some("title"), shuffle: true, ..Default::default() };
+        let v = play(Some("spotify:album:a"), "spotify:track:t", o);
         assert_eq!(v["command"]["endpoint"], "play");
         assert_eq!(v["command"]["context"]["url"], "context://spotify:album:a");
+        assert_eq!(v["command"]["context"]["metadata"]["sorting.criteria"], "title");
         assert_eq!(v["command"]["options"]["skip_to"]["track_uri"], "spotify:track:t");
-        assert_eq!(play(None, "spotify:track:t")["command"]["context"]["uri"], "spotify:track:t");
+        assert_eq!(v["command"]["options"]["player_options_override"]["shuffling_context"], true);
+        let alone = play(None, "spotify:track:t", o);
+        assert_eq!(alone["command"]["context"]["uri"], "spotify:track:t");
+        assert_eq!(alone["command"]["context"]["metadata"], json!({}), "a song alone isn't sorted");
+        assert!(is_list("spotify:playlist:p") && !is_list("spotify:track:t") && !is_list(""));
     }
 }

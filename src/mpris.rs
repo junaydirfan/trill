@@ -215,13 +215,14 @@ mod dbus {
                 let _ = p.set_volume(vol as f64 / 100.0).await;
                 self.vol = Some(vol);
             }
-            if self.shuffle != app.shuffle {
-                let _ = p.set_shuffle(app.shuffle).await;
-                self.shuffle = app.shuffle;
+            let (shuffle, _, repeat) = app.shown_modes();
+            if self.shuffle != shuffle {
+                let _ = p.set_shuffle(shuffle).await;
+                self.shuffle = shuffle;
             }
-            if self.repeat != app.repeat {
-                let _ = p.set_loop_status(loop_status(app.repeat)).await;
-                self.repeat = app.repeat;
+            if self.repeat != repeat {
+                let _ = p.set_loop_status(loop_status(repeat)).await;
+                self.repeat = repeat;
             }
 
             // Clients read Position on demand and extrapolate while Playing; tell them about

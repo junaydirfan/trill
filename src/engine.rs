@@ -6,7 +6,8 @@
 //! - **Librespot**: in-process decoding. Lighter, but only works while Spotify still hands
 //!   librespot audio keys for your account.
 //!
-//! Track ordering, shuffle and the play queue stay in trill for both engines.
+//! Track ordering, shuffle and the play queue stay in trill for both engines, except while one
+//! of Spotify's own lists plays through Soloist (see `app/remote.rs`): Spotify orders that.
 
 use std::{
     fs,
