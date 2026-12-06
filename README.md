@@ -375,3 +375,7 @@ Only if you set your own `client_id`: that second login is for search alone.
 
 **Does For You send my listening history anywhere?**
 No. The play log stays on your computer. Spotify sees the requests For You makes (radio and artist pages for a few seeds), the same kind trill makes while you browse. See [For You](#for-you).
+
+## License
+
+MIT or Apache-2.0, at your option. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
