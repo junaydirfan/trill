@@ -302,7 +302,7 @@ fn draw_table(f: &mut Frame, app: &mut App, main: Rect) {
             };
             let heart = if app.liked.contains(&r.uri) { "♥ " } else { "" };
             // ≡ like the sidebar's Queue: added with `a` and still waiting (the queue is short)
-            let queued = if !in_queue && r.kind == Kind::Track && app.queue.iter().any(|q| q.uri == r.uri) { "≡ " } else { "" };
+            let queued = if !in_queue && r.kind == Kind::Track && app.is_queued(&r.uri) { "≡ " } else { "" };
             Line::from(vec![
                 Span::styled(heart, Style::new().fg(accent())),
                 Span::styled(queued, Style::new().fg(accent())),
@@ -405,8 +405,8 @@ fn now_flags(app: &App) -> Line<'static> {
     if app.audio.crossfade_s > 0 {
         s.push(Span::styled(format!("xfade {}s  ", app.audio.crossfade_s), info));
     }
-    if !app.queue.is_empty() {
-        s.push(Span::styled(format!("queue {}  ", app.queue.len()), info));
+    if app.queued_count() > 0 {
+        s.push(Span::styled(format!("queue {}  ", app.queued_count()), info));
     }
     // where it plays: lit while that's another device, as Spotify's own apps do
     s.push(match app.remote() {
@@ -419,11 +419,8 @@ fn now_flags(app: &App) -> Line<'static> {
         let style = if lit { Style::new().fg(Color::Black).bg(accent()).bold() } else { Style::new().fg(Color::DarkGray) };
         Span::styled(format!(" {icon} "), style)
     };
-    // another device shuffles and repeats by its own settings (no smart shuffle there)
-    let (shuffle, smart, repeat) = match app.remote() {
-        Some(_) => (app.connect.shuffle, false, app.remote_repeat_mode()),
-        None => (app.shuffle, app.smart, app.repeat),
-    };
+    // Spotify's own when it picks what's next (another device, or one of its lists here)
+    let (shuffle, smart, repeat) = app.shown_modes();
     s.push(flag(shuffle, if shuffle && smart { "⇄✦" } else { "⇄" }));
     s.push(flag(repeat != Repeat::Off, if repeat == Repeat::One { "↻1" } else { "↻" }));
     s.push(flag(app.private_on(), "⊘"));

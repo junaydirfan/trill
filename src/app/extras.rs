@@ -454,6 +454,8 @@ impl App {
                     }
                     self.refresh_queue_view();
                 }
+                // shortcut: Spotify's queue can only be replaced whole (set_queue with each entry's uid); add that when asked for
+                Some(super::QSrc::Spotify) => self.status = "Spotify is playing this queue; trill can't take songs out of it yet.".into(),
                 _ => self.status = "Only songs you queued (a) can be removed here.".into(),
             }
             return;

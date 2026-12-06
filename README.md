@@ -142,7 +142,8 @@ To update: `cargo install trill` again, or `git pull` and build again. `cargo in
 - **Edit as you listen:** like, save and follow (`f`), add to and remove from playlists (`A`, ✓ shows where it already is), remove from the open playlist (`D D`). Safe against edits made on your phone meanwhile.
 - **Queue** (`a`, `c`): songs you add play next and show `≡` in every list until they play; `D D` in the queue takes one out.
 - **Private session** (`I`): Spotify's own, for your whole account. On Linux it also hides the song from Discord.
-- **Devices** (`d`): see every Spotify Connect device and move playback to one. While something else plays (your phone, a TV), trill shows it and its keys steer it: play/pause, skip, seek, volume, shuffle, repeat and the queue. Playing a song from a playlist, album, artist or Liked Songs plays it there with the rest of that list.
+- **Devices** (`d`): see every Spotify Connect device and move playback to one. While something else plays (your phone, a TV), trill shows it and its keys steer it: play/pause, skip, seek, volume, shuffle, repeat and the queue.
+- **Spotify's own lists:** a playlist, album, artist or Liked Songs plays as Spotify's list, in the order trill shows it. So moving playback to your phone carries on with the rest of the list, and songs queued or skipped on the phone show up in trill's queue. For You, search results, smart shuffle, a list narrowed with `F`, and `P` on a list of albums keep trill's own order. Songs in Spotify's queue can't be taken out from trill yet.
 - **Desktop:** MPRIS on Linux (KDE's media widget, the lock screen, media keys, `playerctl`, KDE Connect), Now Playing on macOS, and your phone through Spotify Connect.
 - **Themes** (`t`), including `cover`, which takes its colour from the album art. **The mouse** works too.
 - **Remembers you:** volume, EQ, crossfade, shuffle, repeat, sorts, theme and searches come back next time.

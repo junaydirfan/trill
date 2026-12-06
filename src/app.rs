@@ -185,6 +185,15 @@ fn found(all: &Rows, find: &str) -> Rows {
     Arc::new(all.iter().filter(|r| [&r.title, &r.artist, &r.album].iter().any(|f| f.to_lowercase().contains(&q))).cloned().collect())
 }
 
+/// How Spotify compares names when it sorts a list, so a sorted list plays in the order shown:
+/// case, spaces and punctuation don't count, nor a leading "The".
+/// shortcut: accents still count (Spotify folds é into e); fold them if lists show it.
+fn sort_key(s: &str) -> String {
+    let s = s.to_lowercase();
+    let s = s.strip_prefix("the ").unwrap_or(&s);
+    s.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
 fn sorted(sort: Sort, uri: &str, rows: Rows) -> (Rows, Option<&'static str>) {
     let label = Some(sort.label());
     match sort {
@@ -195,7 +204,7 @@ fn sorted(sort: Sort, uri: &str, rows: Rows) -> (Rows, Option<&'static str>) {
         Sort::Added if rows.windows(2).all(|w| w[0].added_at >= w[1].added_at) => (rows, label),
         sort => {
             let mut v = (*rows).clone();
-            let low = |s: &str| s.to_lowercase();
+            let low = |s: &str| sort_key(s);
             match sort {
                 Sort::Title => v.sort_by_cached_key(|r| low(&r.title)),
                 Sort::Artist => v.sort_by_cached_key(|r| (low(&r.artist), low(&r.album))),
@@ -233,6 +242,8 @@ enum QSrc {
     Now,
     Manual(usize),
     Upcoming(usize), // position in `order`
+    /// Queued or coming up in the list Spotify is playing.
+    Spotify,
 }
 
 pub struct View {
@@ -309,6 +320,9 @@ pub struct App {
     devices_task: Option<tokio::task::JoinHandle<()>>,
     /// Soloist's Connect device id (empty without Soloist): playing there is playing here.
     pub local_device: String,
+    /// What plays is one of Spotify's lists, played by Spotify (see `remote.rs`): it picks
+    /// what comes next, not `order`.
+    pub spotify_list: bool,
     /// When to restart Soloist to apply a crossfade change (debounced).
     pub restart_at: Option<Instant>,
     /// End of the private session (unix seconds), shared with the relay that hides Soloist.
@@ -483,6 +497,7 @@ impl App {
             connect: Default::default(),
             devices_task: None,
             local_device: String::new(),
+            spotify_list: false,
             soloist_missing: None,
             restart_at: None,
             private_shared: Arc::default(),
@@ -775,6 +790,9 @@ impl App {
     }
 
     fn show_queue(&mut self) {
+        if self.spotify_drives() {
+            return self.show_spotify_queue();
+        }
         let mut rows = Vec::new();
         self.queue_src.clear();
         if let Some(now) = &self.now {
@@ -957,7 +975,10 @@ impl App {
     }
 
     fn load(&mut self, row: Row) {
-        if self.remote_play(&row) {
+        if self.remote().is_some() {
+            self.connect_play(&row);
+            (self.pos_ms, self.pos_at, self.playing) = (0, Instant::now(), true);
+            self.now = Some(row);
             return;
         }
         self.pending_seek = None; // a resume belongs to the track it was set for
@@ -967,7 +988,9 @@ impl App {
             // Burn the pre-queued track so it can't play later; `play` follows immediately.
             self.engine.skip_next();
         }
-        self.engine.load(&row.uri);
+        if !self.connect_play(&row) {
+            self.engine.load(&row.uri);
+        }
         if self.engine.is_soloist() {
             self.awaiting = Some((row.uri.clone(), Instant::now()));
         }
@@ -984,6 +1007,7 @@ impl App {
         let pos = if tracks.get(before).map(|r| &r.uri) == Some(target) { before } else { 0 };
         self.ctx = if tracks.len() == rows.len() { rows.clone() } else { Arc::new(tracks) };
         self.ctx_src = (self.view.uri.clone(), self.view.title.clone());
+        self.spotify_list = self.plays_as_list(rows);
         self.recs.clear();
         self.reorder(Some(pos));
         self.skips = 0;
@@ -1217,6 +1241,7 @@ impl App {
         let lead_ms = 8_000 + self.audio.crossfade_s * 1000; // crossfade starts earlier
         if !self.engine.is_soloist()
             || self.remote().is_some()
+            || self.spotify_list
             || !self.playing
             || self.awaiting.is_some()
             || self.ahead.is_some()
@@ -1330,21 +1355,28 @@ impl App {
                         Some(r) => self.load(r), // plan changed since we queued it
                         None => self.stop(),
                     }
-                } else if self.now.is_some() && self.near_end() {
+                } else if self.now.is_some() && self.near_end() && !self.spotify_list {
                     // Soloist moved on by itself (autoplay) at the end of our track: play our next.
                     self.next(true);
                 } else {
-                    // Changed from another device (phone etc.): follow it.
+                    // Spotify's list moved on, or a change from another device (phone etc.): follow
+                    // it, keeping our place in the list so smart shuffle can carry on from there.
+                    if let Some(i) = self.ctx.iter().position(|r| r.uri == row.uri)
+                        && let Some(p) = self.order.iter().position(|&o| o == i)
+                    {
+                        self.cursor = p;
+                    }
                     self.now = Some(row);
                     self.pos_ms = 0;
                     self.pos_at = Instant::now();
+                    self.refresh_queue_view();
                 }
             }
             EngineEvent::Idle => {
                 if self.awaiting.is_some() {
                     return false;
                 }
-                if self.now.is_some() && self.near_end() {
+                if self.now.is_some() && self.near_end() && !self.spotify_list {
                     self.next(true);
                 } else {
                     self.playing = false;
@@ -1550,10 +1582,11 @@ impl App {
             Remote::SetPosition(ms) => self.seek_to(ms),
             Remote::Volume(v) => self.set_volume(v),
             Remote::Shuffle(on) => {
-                if on != self.shuffle {
+                if on != self.shown_modes().0 && !self.spotify_shuffle(on) {
                     self.set_shuffle(on, false)
                 }
             }
+            Remote::Loop(r) if self.spotify_repeat(r) => {}
             Remote::Loop(r) => {
                 self.repeat = r;
                 self.save_prefs();
@@ -1564,7 +1597,7 @@ impl App {
 
     /// `s`: shuffle off → on → smart → off.
     fn toggle_shuffle(&mut self) {
-        if self.remote_shuffle() {
+        if self.spotify_cycle_shuffle() {
             return;
         }
         match (self.shuffle, self.smart) {
@@ -1606,6 +1639,8 @@ impl App {
                         self.load(r);
                     }
                 }
+                // Spotify's list: start it again from there (a song only queued plays on its own)
+                Some(QSrc::Spotify) => self.load(row.clone()),
                 Some(QSrc::Upcoming(p)) if p < self.order.len() => {
                     self.cursor = p;
                     let r = self.at(self.order[p]).clone();
@@ -1628,7 +1663,7 @@ impl App {
     fn enqueue(&mut self) {
         let Some(i) = self.view.state.selected() else { return };
         let Some(r) = self.view.rows.get(i).filter(|r| r.kind == Kind::Track).cloned() else { return };
-        if !self.remote_enqueue(&r) {
+        if !self.spotify_enqueue(&r) {
             self.status = format!("Queued: {} ({} in queue)", r.title, self.queue.len() + 1);
             self.queue.push_back(r);
         }
@@ -2004,7 +2039,12 @@ impl App {
             }
             KeyCode::Char('E') => self.eq_panel = Some(0),
             KeyCode::Char('x') => self.cycle_crossfade(),
-            KeyCode::Char('r') if self.remote_repeat() => {}
+            KeyCode::Char('r')
+                if self.spotify_repeat(match self.shown_modes().2 {
+                    Repeat::Off => Repeat::All,
+                    Repeat::All => Repeat::One,
+                    Repeat::One => Repeat::Off,
+                }) => {}
             KeyCode::Char('r') => {
                 self.repeat = match self.repeat {
                     Repeat::Off => Repeat::All,
@@ -2076,6 +2116,16 @@ fn popup_row((area, offset): (Rect, usize), len: usize, pos: (u16, u16)) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sorts_names_as_spotify_does() {
+        // seen in Spotify's own title, artist and album orders
+        let mut v = ["Highway to Hell", "hi grace", "The Hill", "He Who Runs", "Hertz", "Hey Jude", "Hey, Hey, What Can I Do"];
+        v.sort_by_cached_key(|s| sort_key(s));
+        assert_eq!(v, ["Hertz", "He Who Runs", "Hey, Hey, What Can I Do", "Hey Jude", "Highway to Hell", "hi grace", "The Hill"]);
+        assert_eq!(sort_key("The Growlers"), "growlers");
+        assert_eq!(sort_key("DON’T LISTEN"), sort_key("dont listen"));
+    }
 
     #[test]
     fn volume_slider_maps_columns() {
