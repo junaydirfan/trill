@@ -33,10 +33,10 @@ trill is Spotify for the terminal. Audio comes from **Soloist**, Spotify's own h
 ## Get started
 
 <p align="center">
-  <img src="assets/readme/get-started.svg" width="880" alt="Get started in four steps, about ten minutes, once. 1: install trill with one command. 2: get a free Soloist API key from Spotify's developer dashboard and save it. 3: run trill --update-soloist to download Spotify's player. 4: run trill --pair once with your phone, then just trill.">
+  <img src="assets/readme/get-started.svg" width="880" alt="Get started in three steps, a few minutes, once. 1: install trill with one command. 2: run trill: it opens Spotify's developer dashboard for a free Soloist key, then downloads Spotify's player. 3: pick trill on your phone once to pair, and it plays.">
 </p>
 
-You need **Spotify Premium**. Each step happens once.
+You need **Spotify Premium**.
 
 **1. Install trill**
 
@@ -68,19 +68,13 @@ Expand-Archive -Force "$env:TEMP\trill.zip" $dir
 [Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$dir", "User")
 ```
 
-**2. Get a Soloist key.** Sign in at https://developer.spotify.com/dashboard with your Premium account, open the **Soloist API Key** page and create a key (it starts with `spak_`). It belongs to your account, so keep it private like a password.
+**2. Run `trill`.** The first time, it walks you through the rest, once:
 
-**3. Save it where trill looks for it**, then download Soloist:
+- **A Soloist key.** trill opens Spotify's developer dashboard: sign in with your Premium account, open the **Soloist API Key** page, create a key (it starts with `spak_`) and paste it into trill. It belongs to your account, so keep it private like a password.
+- **Soloist**, Spotify's own player: trill downloads it.
+- **Pairing**: open Spotify on your phone (same Wi-Fi), tap the devices icon and pick **trill**.
 
-```bash
-mkdir -p ~/.config/trill && touch ~/.config/trill/soloist_api_key && chmod 600 ~/.config/trill/soloist_api_key
-${EDITOR:-nano} ~/.config/trill/soloist_api_key      # paste the key, save
-trill --update-soloist
-```
-
-On Windows: `New-Item -Force -ItemType File $HOME\.config\trill\soloist_api_key; notepad $HOME\.config\trill\soloist_api_key`, paste, save, then `trill --update-soloist`.
-
-**4. Pair and play.** Run `trill --pair`, open Spotify on your phone (same Wi-Fi), tap the devices icon and pick **trill**. Then run **`trill`**. Your browser opens once to log in; after that it starts straight away. Press `?` for every key.
+Then your browser opens once to log in, and your library appears. After that, `trill` starts straight away. Press `?` for every key.
 
 **Updating:** `trill --update` gets the latest release (`brew upgrade trill` if Homebrew installed it); your login, key, pairing and settings stay. trill also mentions a new release at the bottom right, once a day at most. Spotify's Soloist builds last 90 days: when trill says yours has expired, run `trill --update-soloist` again.
 
@@ -88,7 +82,7 @@ On Windows: `New-Item -Force -ItemType File $HOME\.config\trill\soloist_api_key;
 <summary><strong>If something doesn't work</strong></summary>
 
 - **"trill is not recognized" / "command not found":** open a new terminal window after installing. On Linux with fish, run `fish_add_path ~/.local/bin` once.
-- **Every song is skipped with "Unavailable":** trill isn't playing through Soloist, and the message says what's missing. Usually the key isn't in `~/.config/trill/soloist_api_key` (on Windows, `C:\Users\<you>\.config\trill\soloist_api_key`; a key saved as `soloist_api_key.txt` works too), or `trill --update-soloist` hasn't been run.
+- **Setup stopped halfway:** run `trill` again; it carries on from the step it stopped at. The key is saved in `~/.config/trill/soloist_api_key` (on Windows, `C:\Users\<you>\.config\trill\soloist_api_key`); to use a different key, replace that file's contents.
 - **"Soloist isn't signed in":** run `trill --pair` again with your phone on the same Wi-Fi, and allow the firewall or local network prompt on Windows and macOS.
 - **"Can't reach Spotify":** trill is offline. Your saved login is kept, so just start it again once you're connected.
 - **Album art looks pixelated:** the terminal can't show images, so trill draws the cover with coloured blocks. That's always the case in Apple's Terminal, Alacritty, tmux and the old Windows console. Ghostty, kitty, WezTerm, foot, iTerm2, Konsole and Windows Terminal show the real cover.
@@ -299,10 +293,7 @@ Optional, in `~/.config/trill/config`:
 
 ```ini
 bitrate = 320          # 96 | 160 | 320
-audio_cache_mb = 0     # >0 keeps played songs on disk (librespot backend)
-normalise = false
 client_id =            # your own Spotify app, used only for search (below)
-backend = auto         # auto | soloist | librespot
 device_name = trill    # how Soloist shows up in Spotify Connect
 soloist_cache_mb = 200
 soloist_ws =           # host:port of a Soloist you already run, instead of starting one
@@ -369,10 +360,10 @@ Soloist's own output goes to `~/.cache/trill/soloist.log`.
 ## FAQ
 
 **Why not just librespot?**
-On many accounts Spotify no longer gives librespot the keys to decrypt audio. trill still uses librespot for everything except playback, and `backend = librespot` switches to it if your account still works with it.
+On many accounts Spotify no longer gives librespot the keys to decrypt audio. trill uses librespot for everything except playback, which is always Soloist.
 
 **Does it work without Premium?**
-No. Soloist and librespot both need Premium.
+No. Soloist needs Premium.
 
 **Only CachyOS?**
 No. It's made and measured there, but any Linux with PipeWire or PulseAudio works, and so do Apple Silicon Macs and Windows PCs.

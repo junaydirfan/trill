@@ -88,7 +88,7 @@ fn main() {
     }
     if has("-h") || has("--help") {
         println!("trill — lean terminal Spotify player (Premium required)\n");
-        println!("  trill                   start (first run opens a browser to log in)");
+        println!("  trill                   start (the first run walks you through setup)");
         println!("  trill --update          update trill to the latest release");
         println!("  trill --update-soloist  download/refresh Spotify's Soloist player (every <90 days)");
         println!("  trill --pair            pair Soloist once via the Spotify app on your phone");

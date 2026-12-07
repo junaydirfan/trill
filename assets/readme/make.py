@@ -468,15 +468,14 @@ def foryou():
 def start():
     steps = [
         ("1", "Install", ["one command,", "see below"]),
-        ("2", "Soloist key", ["free, from Spotify's", "developer dashboard"]),
-        ("3", "Get Soloist", ["trill --update-soloist", "downloads it"]),
-        ("4", "Pair, play", ["trill --pair once,", "then just trill"]),
+        ("2", "Run trill", ["it asks for a free key", "and gets Soloist"]),
+        ("3", "Pair, play", ["pick trill on your", "phone, once"]),
     ]
     h = 190
-    s = Svg(W, h, "Get started in four steps, about ten minutes, once. 1: install trill with one command. 2: get a free Soloist API key from Spotify's developer dashboard and save it. 3: run trill --update-soloist to download Spotify's player. 4: run trill --pair once with your phone, then just trill.")
+    s = Svg(W, h, "Get started in three steps, a few minutes, once. 1: install trill with one command. 2: run trill: it opens Spotify's developer dashboard for a free Soloist key, then downloads Spotify's player. 3: pick trill on your phone once to pair, and it plays.")
     s.card()
-    s.pane(24, 26, W - 49, h - 53, "get started", "about ten minutes, once")
-    cw = (W - 88 - 3 * 24) / 4
+    s.pane(24, 26, W - 49, h - 53, "get started", "a few minutes, once")
+    cw = (W - 88 - (len(steps) - 1) * 24) / len(steps)
     s.defs.append(f'<marker id="sa" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8z" fill="{DIM}"/></marker>')
     for i, (n, title, lines) in enumerate(steps):
         x = 44 + i * (cw + 24)
@@ -486,7 +485,7 @@ def start():
         s.text(x + 40, top + 27, title, 15, 600, TXT)
         for j, l in enumerate(lines):
             s.text(x + 40, top + 52 + j * 18, l, 12, 400, MID)
-        if i < 3:
+        if i < len(steps) - 1:
             ax = x + cw - 6
             s.add(f'<path d="M{ax} {top + 22}L{ax + 22} {top + 22}" stroke="{DIM}" stroke-width="1.2" fill="none" marker-end="url(#sa)"/>')
     s.save("get-started.svg")
