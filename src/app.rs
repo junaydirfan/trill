@@ -242,8 +242,8 @@ enum QSrc {
     Now,
     Manual(usize),
     Upcoming(usize), // position in `order`
-    /// Queued or coming up in the list Spotify is playing.
-    Spotify,
+    /// Queued or coming up in the list Spotify is playing (its place in `connect.next`).
+    Spotify(usize),
 }
 
 pub struct View {
@@ -1640,7 +1640,7 @@ impl App {
                     }
                 }
                 // Spotify's list: start it again from there (a song only queued plays on its own)
-                Some(QSrc::Spotify) => self.load(row.clone()),
+                Some(QSrc::Spotify(_)) => self.load(row.clone()),
                 Some(QSrc::Upcoming(p)) if p < self.order.len() => {
                     self.cursor = p;
                     let r = self.at(self.order[p]).clone();
@@ -2083,6 +2083,8 @@ impl App {
             KeyCode::Char('u') => self.open_home(false),
             KeyCode::Char('U') => self.open_home(true),
             KeyCode::Char('D') => self.remove_from_playlist(),
+            KeyCode::Char('K') => self.move_in_queue(true),
+            KeyCode::Char('J') => self.move_in_queue(false),
             KeyCode::Char('L') => self.toggle_lyrics(),
             KeyCode::Char('i') => self.toggle_art(),
             KeyCode::Char('?') => self.help_open = true,

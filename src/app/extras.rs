@@ -444,19 +444,61 @@ impl App {
         self.chooser = Some(c);
     }
 
-    pub(super) fn remove_from_playlist(&mut self) {
-        if self.view.uri == "trill:queue" {
-            // the songs you queued with `a`; the rest of the queue is just the list playing
-            match self.view.state.selected().and_then(|i| self.queue_src.get(i)).copied() {
-                Some(super::QSrc::Manual(q)) => {
-                    if let Some(r) = self.queue.remove(q) {
-                        self.status = format!("Removed “{}” from the queue", r.title);
-                    }
-                    self.refresh_queue_view();
+    /// `K` / `J` in the queue: move the song up or down among the songs you queued, or (when
+    /// Spotify plays one of its lists) among the list's.
+    pub(super) fn move_in_queue(&mut self, up: bool) {
+        if self.view.uri != "trill:queue" {
+            self.status = "J and K move songs in the queue (c).".into();
+            return;
+        }
+        let Some(i) = self.view.state.selected() else { return };
+        let moved = match self.queue_src.get(i).copied() {
+            Some(super::QSrc::Manual(q)) => match if up { q.checked_sub(1) } else { Some(q + 1).filter(|&t| t < self.queue.len()) } {
+                Some(t) => {
+                    self.queue.swap(q, t);
+                    true
                 }
-                // shortcut: Spotify's queue can only be replaced whole (set_queue with each entry's uid); add that when asked for
-                Some(super::QSrc::Spotify) => self.status = "Spotify is playing this queue; trill can't take songs out of it yet.".into(),
-                _ => self.status = "Only songs you queued (a) can be removed here.".into(),
+                None => false,
+            },
+            Some(super::QSrc::Spotify(n)) => self.spotify_move(n, up).is_some(),
+            _ => false,
+        };
+        if !moved {
+            self.status = "Songs move among the songs you queued, or among the list's.".into();
+            return;
+        }
+        self.refresh_queue_view();
+        self.view.state.select(Some(if up { i - 1 } else { i + 1 }));
+    }
+
+    /// The first `D` on a song asks; a second within 4 s on the same song says yes.
+    fn confirm_remove(&mut self, row: &Row, from: &str) -> bool {
+        let confirmed = self.confirm_remove.take().is_some_and(|(u, at)| u == row.uri && at.elapsed() < Duration::from_secs(4));
+        if !confirmed {
+            self.status = format!("Remove “{}” from {from}? Press D again.", row.title);
+            self.confirm_remove = Some((row.uri.clone(), Instant::now()));
+        }
+        confirmed
+    }
+
+    pub(super) fn remove_from_playlist(&mut self) {
+        let Some(row) = self.view.state.selected().and_then(|i| self.view.rows.get(i)).cloned() else { return };
+        if self.view.uri == "trill:queue" {
+            // the songs you queued with `a`, or Spotify's queue and list; trill's own order is just the list playing
+            let src = self.view.state.selected().and_then(|i| self.queue_src.get(i)).copied();
+            if !matches!(src, Some(super::QSrc::Manual(_) | super::QSrc::Spotify(_))) {
+                self.status = "Only songs you queued (a) can be removed here.".into();
+            } else if self.confirm_remove(&row, "the queue") {
+                match src {
+                    Some(super::QSrc::Manual(q)) => {
+                        if let Some(r) = self.queue.remove(q) {
+                            self.status = format!("Removed “{}” from the queue", r.title);
+                        }
+                    }
+                    Some(super::QSrc::Spotify(n)) => self.spotify_remove(n, &row.title),
+                    _ => {}
+                }
+                self.refresh_queue_view();
             }
             return;
         }
@@ -469,14 +511,7 @@ impl App {
             return;
         }
         let (playlist, name) = (side.uri.clone(), side.name.clone());
-        let Some(row) = self.view.state.selected().and_then(|i| self.view.rows.get(i)).cloned() else { return };
-        let confirmed = self
-            .confirm_remove
-            .take()
-            .is_some_and(|(u, at)| u == row.uri && at.elapsed() < Duration::from_secs(4));
-        if !confirmed {
-            self.status = format!("Remove “{}” from {name}? Press D again.", row.title);
-            self.confirm_remove = Some((row.uri, Instant::now()));
+        if !self.confirm_remove(&row, &name) {
             return;
         }
         self.status = format!("Removing “{}”…", row.title);
