@@ -21,6 +21,7 @@ mod theme;
 mod mpris;
 #[cfg(target_os = "linux")]
 mod relay;
+mod setup;
 mod ui;
 mod update;
 
@@ -114,6 +115,13 @@ fn main() {
     }
     if has("--pair") {
         std::process::exit(pair_soloist(&cfg));
+    }
+    // First run (or a step left unfinished): walk through what's missing. --preview plays nothing.
+    if !has("--preview") {
+        let code = setup::run(&cfg);
+        if code != 0 {
+            std::process::exit(code);
+        }
     }
     // Hidden diagnostics: which image protocol / font size this terminal reports.
     if has("--debug-term") {
@@ -245,7 +253,7 @@ fn pair_soloist(cfg: &Config) -> i32 {
     println!("and pick “{}”. This window finishes by itself once paired.\n", opts.device_name);
     match opts.base_command().arg("-p").status() {
         Ok(s) if s.success() => {
-            println!("\nPaired. Run `trill`.");
+            println!("\nPaired.");
             0
         }
         Ok(s) => {

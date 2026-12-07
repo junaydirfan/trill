@@ -13,7 +13,8 @@
 //! remap = right:enter left:backspace   # make one key act as another in the lists
 //! ```
 //!
-//! The Soloist API key is read from `$SOLOIST_API_KEY` or `~/.config/trill/soloist_api_key`.
+//! The Soloist API key is read from `$SOLOIST_API_KEY` or `~/.config/trill/soloist_api_key`;
+//! on first run trill asks for it and saves it there (see `setup.rs`).
 
 use std::{
     collections::HashMap,
