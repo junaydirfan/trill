@@ -1,18 +1,34 @@
 # Builds and tests trill on Linux, macOS (Apple Silicon) and Windows on every push.
-# A `v*` tag also attaches a ready-to-run binary for each to that GitHub release.
+# When master has a version in Cargo.toml with no release yet (a PR that bumps it was merged), it also
+# releases it: tags it, attaches a ready-to-run binary for each, publishes to crates.io and updates Homebrew.
 name: CI
 
 on:
   push:
     branches: [master]
-    tags: ["v*"]
   pull_request:
 
 permissions:
-  contents: write # only used on tags, to upload release files
+  contents: write # only used when releasing, to tag and upload release files
 
 jobs:
+  # The tag to release ("v1.2.3"), or empty: only on master, and only when that version has no release yet.
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: v
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          gh release view "$tag" >/dev/null 2>&1 || echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -27,12 +43,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      # `trill --update` compares the release tag with the version built into trill
-      - name: Tag matches Cargo.toml
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: bash
-        run: test "$GITHUB_REF_NAME" = "v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
-
       - name: Linux build deps
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libpulse-dev pkg-config libssl-dev
@@ -45,7 +55,7 @@ jobs:
       - run: cargo clippy --release --locked
 
       - name: Package
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: needs.version.outputs.tag != ''
         shell: bash
         run: |
           if [ "$RUNNER_OS" = Windows ]; then
@@ -55,19 +65,20 @@ jobs:
           fi
 
       - name: Upload to the release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: needs.version.outputs.tag != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
-          # whichever job gets here first creates the release; the others just upload
-          gh release create "$GITHUB_REF_NAME" --generate-notes 2>/dev/null || true
-          gh release upload "$GITHUB_REF_NAME" "${{ matrix.asset }}" --clobber
+          # whichever job gets here first creates the release (and its tag); the others just upload
+          gh release create "$TAG" --target "$GITHUB_SHA" --generate-notes 2>/dev/null || true
+          gh release upload "$TAG" "${{ matrix.asset }}" --clobber
 
-  # After a tag's builds are uploaded: publish to crates.io and point the Homebrew formula at the new macOS build.
+  # After a release's builds are uploaded: publish to crates.io and point the Homebrew formula at the new macOS build.
   crates:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    if: needs.version.outputs.tag != ''
+    needs: [version, build]
     runs-on: ubuntu-latest
     permissions:
       id-token: write # crates.io trusted publishing, no stored token
@@ -82,11 +93,12 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
   homebrew:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    if: needs.version.outputs.tag != ''
+    needs: [version, build]
     runs-on: ubuntu-latest
     env:
       TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      TAG: ${{ needs.version.outputs.tag }}
     steps:
       - name: Update junaydirfan/homebrew-tap
         if: env.TAP_TOKEN != ''
@@ -94,11 +106,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           asset=trill-macos-arm64.tar.gz
-          gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" -p "$asset"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$asset"
           sha=$(sha256sum "$asset" | cut -d' ' -f1)
-          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$asset"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$asset"
           git clone -q "https://x-access-token:$TAP_TOKEN@github.com/junaydirfan/homebrew-tap" tap && cd tap
           sed -i -E "s|^  url \".*\"|  url \"$url\"|; s|^  sha256 \".*\"|  sha256 \"$sha\"|" Formula/trill.rb
           git diff --quiet && exit 0 # already up to date (a re-run)
-          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qam "trill ${GITHUB_REF_NAME#v}"
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qam "trill ${TAG#v}"
           git push -q
