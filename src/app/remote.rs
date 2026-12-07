@@ -285,8 +285,7 @@ impl App {
         let Some(to) = self.connect_target() else { return false };
         devices::send(&self.session, &to, vec![queue_cmd(&row.uri)]);
         // ≡ at once; Spotify's own list replaces this with its next update
-        let at = self.connect.next.iter().take_while(|u| u.queued).count();
-        self.connect.next.insert(at, devices::Upcoming { uri: row.uri.clone(), title: row.title.clone(), queued: true });
+        self.connect.enqueue(&row.uri);
         self.status = format!("Queued: {}", row.title);
         true
     }
@@ -299,14 +298,34 @@ impl App {
             rows.push(now.clone());
             self.queue_src.push(QSrc::Now);
         }
-        for u in &self.connect.next {
+        for (i, u) in self.connect.next.iter().enumerate() {
             let known = self.ctx.iter().find(|r| r.uri == u.uri).or_else(|| self.view.all.iter().find(|r| r.uri == u.uri));
             rows.push(known.cloned().unwrap_or_else(|| placeholder(&u.uri, &u.title, 0)));
-            self.queue_src.push(QSrc::Spotify);
+            self.queue_src.push(QSrc::Spotify(i));
         }
         let queued = self.queued_count();
         let title = format!("Queue — {queued} queued, {} up next on Spotify", rows.len().saturating_sub(queued + self.now.is_some() as usize));
         self.show("trill:queue".into(), title, Arc::new(rows));
+    }
+
+    /// `D D` on the `i`th song Spotify plays next.
+    pub(super) fn spotify_remove(&mut self, i: usize, title: &str) {
+        if self.connect.remove_next(i) && self.send_queue() {
+            self.status = format!("Removed “{title}” from the queue");
+        }
+    }
+
+    /// `J` / `K` on the `i`th song Spotify plays next: where it went, if it could move.
+    pub(super) fn spotify_move(&mut self, i: usize, up: bool) -> Option<usize> {
+        let j = self.connect.move_next(i, up)?;
+        self.send_queue();
+        Some(j)
+    }
+
+    fn send_queue(&mut self) -> bool {
+        let Some(to) = self.connect_target() else { return false };
+        devices::send(&self.session, &to, vec![devices::set_queue(&self.connect.queue)]);
+        true
     }
 
     /// The device volume when it's another one.

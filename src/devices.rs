@@ -13,6 +13,7 @@ use librespot_core::{
     spclient::TransferRequest,
 };
 use librespot_protocol::connect::{Capabilities, Cluster, ClusterUpdate, Device as PDevice, DeviceInfo, MemberType, PutStateReason, PutStateRequest};
+use librespot_protocol::player::ProvidedTrack;
 use protobuf::{EnumOrUnknown, Message as _, MessageField};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
@@ -34,6 +35,16 @@ pub struct Upcoming {
     pub title: String,
     /// Added to the queue (rather than next in the list).
     pub queued: bool,
+    /// Its place in `State::queue.next`.
+    pub at: usize,
+}
+
+/// Spotify's queue as it sent it: `set_queue` sends it back whole, edited.
+#[derive(Clone, Debug, Default)]
+pub struct Queue {
+    pub next: Vec<ProvidedTrack>,
+    pub prev: Vec<ProvidedTrack>,
+    pub revision: String,
 }
 
 /// What Spotify last said about the account's playback.
@@ -45,8 +56,9 @@ pub struct State {
     pub track: String,
     /// The list it plays from ("spotify:playlist:…"; a song's own uri when it plays alone).
     pub context: String,
-    /// What Spotify plays next: queued songs first, then the rest of the list.
+    /// What Spotify plays next: queued songs first, then the rest of the list (from `queue`).
     pub next: Vec<Upcoming>,
+    pub queue: Queue,
     pub paused: bool,
     /// Position when this state arrived (`at`).
     pub pos_ms: u32,
@@ -84,13 +96,8 @@ impl State {
             active: c.active_device_id.clone(),
             track: p.track.uri.clone(),
             context: p.context_uri.clone(),
-            next: p
-                .next_tracks
-                .iter()
-                .filter(|t| t.uri.starts_with("spotify:track:"))
-                .take(100)
-                .map(|t| Upcoming { uri: t.uri.clone(), title: t.metadata.get("title").cloned().unwrap_or_default(), queued: t.provider == "queue" })
-                .collect(),
+            next: upcoming(&p.next_tracks),
+            queue: Queue { next: p.next_tracks.clone(), prev: p.prev_tracks.clone(), revision: p.queue_revision.clone() },
             paused,
             pos_ms: (p.position_as_of_timestamp + ran).clamp(0, u32::MAX as i64) as u32,
             at: Some(Instant::now()),
@@ -101,9 +108,65 @@ impl State {
         }
     }
 
+    /// Queue `uri` after the songs already queued (shown until Spotify's echo replaces it).
+    pub fn enqueue(&mut self, uri: &str) {
+        let at = self.queue.next.iter().take_while(|t| t.provider == "queue").count();
+        self.queue.next.insert(at, queued_track(uri));
+        self.next = upcoming(&self.queue.next);
+    }
+
+    /// Take the `i`th upcoming song out. Send `set_queue(&self.queue)` after.
+    pub fn remove_next(&mut self, i: usize) -> bool {
+        let Some(u) = self.next.get(i) else { return false };
+        self.queue.next.remove(u.at);
+        self.next = upcoming(&self.queue.next);
+        true
+    }
+
+    /// Swap the `i`th upcoming song with the one before (`up`) or after it, when both come from
+    /// the same place (both queued, both from the list, both autoplay). Returns where it went.
+    pub fn move_next(&mut self, i: usize, up: bool) -> Option<usize> {
+        let j = if up { i.checked_sub(1)? } else { i + 1 };
+        let (a, b) = (self.next.get(i)?, self.next.get(j)?);
+        if self.queue.next[a.at].provider != self.queue.next[b.at].provider {
+            return None;
+        }
+        self.queue.next.swap(a.at, b.at);
+        self.next = upcoming(&self.queue.next);
+        Some(j)
+    }
+
     pub fn device(&self, id: &str) -> Option<&Device> {
         self.devices.iter().find(|d| d.id == id)
     }
+}
+
+/// The songs among Spotify's next tracks (not its delimiters and such), at most 100.
+fn upcoming(next: &[ProvidedTrack]) -> Vec<Upcoming> {
+    next.iter()
+        .enumerate()
+        .filter(|(_, t)| t.uri.starts_with("spotify:track:"))
+        .take(100)
+        .map(|(at, t)| Upcoming { uri: t.uri.clone(), title: t.metadata.get("title").cloned().unwrap_or_default(), queued: t.provider == "queue", at })
+        .collect()
+}
+
+/// A song added to Spotify's queue, as Spotify writes one.
+pub fn queued_track(uri: &str) -> ProvidedTrack {
+    ProvidedTrack { uri: uri.into(), provider: "queue".into(), metadata: [("is_queued".into(), "true".into())].into(), ..Default::default() }
+}
+
+/// Replace what plays next with `q` (Spotify's queue, edited): how its apps remove and move songs.
+pub fn set_queue(q: &Queue) -> Value {
+    let track = |t: &ProvidedTrack| json!({ "uri": t.uri, "uid": t.uid, "metadata": t.metadata, "provider": t.provider });
+    command(
+        "set_queue",
+        json!({
+            "next_tracks": q.next.iter().map(track).collect::<Vec<_>>(),
+            "prev_tracks": q.prev.iter().map(track).collect::<Vec<_>>(),
+            "queue_revision": q.revision,
+        }),
+    )
 }
 
 /// Join the cluster and send `Msg::Devices` for its state now and on every change. Runs until
@@ -282,6 +345,33 @@ mod tests {
         assert_eq!((s.active.as_str(), s.track.as_str(), s.paused, s.pos_ms, s.duration_ms), ("tv", "spotify:track:x", true, 42_000, 200_000));
         assert_eq!(s.devices[0].volume, 50);
         assert_eq!(s.next.iter().map(|u| (u.uri.as_str(), u.queued)).collect::<Vec<_>>(), [("spotify:track:q", true), ("spotify:track:n", false)]);
+    }
+
+    #[test]
+    fn edits_the_queue() {
+        let mut s = State::default();
+        for (uri, provider) in [("spotify:track:q1", "queue"), ("spotify:track:n1", "context"), ("spotify:delimiter", "context"), ("spotify:track:n2", "context")] {
+            s.queue.next.push(ProvidedTrack { uri: uri.into(), uid: format!("u-{uri}"), provider: provider.into(), ..Default::default() });
+        }
+        s.queue.revision = "7".into();
+        let uris = |s: &State| s.next.iter().map(|u| u.uri.trim_start_matches("spotify:track:").to_string()).collect::<Vec<_>>();
+        s.enqueue("spotify:track:q2");
+        assert_eq!(uris(&s), ["q1", "q2", "n1", "n2"], "queued after the queue, before the list");
+        assert_eq!(s.move_next(1, true), Some(0));
+        assert_eq!(uris(&s), ["q2", "q1", "n1", "n2"]);
+        assert_eq!(s.move_next(1, false), None, "a queued song doesn't move into the list");
+        assert_eq!(s.move_next(0, true), None);
+        assert_eq!(s.move_next(2, false), Some(3), "songs move past what isn't a song");
+        assert_eq!(uris(&s), ["q2", "q1", "n2", "n1"]);
+        assert!(s.remove_next(1) && !s.remove_next(9));
+        assert_eq!(uris(&s), ["q2", "n2", "n1"]);
+        let v = set_queue(&s.queue);
+        assert_eq!(v["command"]["endpoint"], "set_queue");
+        assert_eq!(v["command"]["queue_revision"], "7");
+        let next = v["command"]["next_tracks"].as_array().unwrap();
+        assert_eq!(next.len(), 4, "the delimiter goes back too");
+        assert_eq!(next[0]["metadata"]["is_queued"], "true");
+        assert_eq!(next[1]["uid"], "u-spotify:track:n2");
     }
 
     #[test]

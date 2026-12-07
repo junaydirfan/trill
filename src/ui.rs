@@ -658,6 +658,7 @@ const HELP: [(&str, &[(&str, &str)]); 4] = [
         ("a", "add to queue (≡ marks queued songs)"),
         ("A", "add to / remove from a playlist"),
         ("D D", "remove from the playlist · queue"),
+        ("K J", "move up / down in the queue"),
         ("y  Y", "copy link: highlighted · open list"),
         ("I", "private session ⊘ on / off (6 h)"),
         ("X", "not interested (For You, ✦ songs)"),
