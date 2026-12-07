@@ -1,13 +1,9 @@
-//! Playback engines.
+//! Playback through Soloist: Spotify's official headless player, run as a child process and
+//! driven over its local WebSocket API. Spotify handles decryption, so it works on accounts
+//! where librespot's audio keys are refused (librespot issue #1649).
 //!
-//! - **Soloist**: Spotify's official headless player, run as a child process and driven
-//!   over its local WebSocket API. Spotify handles decryption, so it works on accounts where
-//!   librespot's audio keys are refused (librespot issue #1649).
-//! - **Librespot**: in-process decoding. Lighter, but only works while Spotify still hands
-//!   librespot audio keys for your account.
-//!
-//! Track ordering, shuffle and the play queue stay in trill for both engines, except while one
-//! of Spotify's own lists plays through Soloist (see `app/remote.rs`): Spotify orders that.
+//! Track ordering, shuffle and the play queue stay in trill, except while one of Spotify's own
+//! lists plays (see `app/remote.rs`): Spotify orders that.
 
 use std::{
     fs,
@@ -18,11 +14,6 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
-use librespot_core::SpotifyUri;
-use librespot_playback::{
-    mixer::Mixer,
-    player::{Player, PlayerEvent},
-};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio_tungstenite::tungstenite::Message;
@@ -33,10 +24,6 @@ use crate::api::{Kind, Row};
 pub enum EngineEvent {
     /// Position anchor; `playing: None` keeps the current play/pause state.
     Position { pos_ms: u32, playing: Option<bool> },
-    Stopped,
-    Ended,
-    Unavailable,
-    PreloadNext,
     /// Soloist reports the item now loaded (with its own metadata).
     TrackChanged(Row),
     /// Soloist went idle (nothing loaded / context finished).
@@ -48,19 +35,10 @@ pub enum EngineEvent {
     Deactivated,
 }
 
-pub enum Engine {
-    Librespot { player: Arc<Player>, mixer: Arc<dyn Mixer> },
-    Soloist { tx: UnboundedSender<String>, pid: Option<u32> },
-}
-
-impl Engine {
-    /// Soloist's process id (None for librespot or an external daemon).
-    pub fn pid(&self) -> Option<u32> {
-        match self {
-            Engine::Soloist { pid, .. } => *pid,
-            Engine::Librespot { .. } => None,
-        }
-    }
+pub struct Engine {
+    tx: UnboundedSender<String>,
+    /// None for an external daemon (`soloist_ws`)
+    pid: Option<u32>,
 }
 
 fn cmd(command: &str) -> Value {
@@ -68,59 +46,37 @@ fn cmd(command: &str) -> Value {
 }
 
 impl Engine {
-    pub fn is_soloist(&self) -> bool {
-        matches!(self, Engine::Soloist { .. })
+    /// An engine whose commands go nowhere, for `--preview` (shows the UI, plays nothing).
+    pub fn idle() -> Engine {
+        Engine { tx: unbounded_channel().0, pid: None }
+    }
+
+    /// Soloist's process id (None for an external daemon).
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
     }
 
     fn send(&self, v: Value) {
-        if let Engine::Soloist { tx, .. } = self {
-            log::debug!("soloist <- {v}");
-            let _ = tx.send(v.to_string());
-        }
+        log::debug!("soloist <- {v}");
+        let _ = self.tx.send(v.to_string());
     }
 
     pub fn load(&self, uri: &str) {
-        match self {
-            Engine::Librespot { player, .. } => {
-                if let Ok(u) = SpotifyUri::from_uri(uri) {
-                    player.load(u, true, 0);
-                }
-            }
-            Engine::Soloist { .. } => {
-                let mut v = cmd("play");
-                v["uri"] = uri.into();
-                self.send(v);
-            }
-        }
-    }
-
-    pub fn preload(&self, uri: &str) {
-        if let Engine::Librespot { player, .. } = self
-            && let Ok(u) = SpotifyUri::from_uri(uri)
-        {
-            player.preload(u);
-        }
+        let mut v = cmd("play");
+        v["uri"] = uri.into();
+        self.send(v);
     }
 
     pub fn resume(&self) {
-        match self {
-            Engine::Librespot { player, .. } => player.play(),
-            Engine::Soloist { .. } => self.send(cmd("play")),
-        }
+        self.send(cmd("play"));
     }
 
     pub fn pause(&self) {
-        match self {
-            Engine::Librespot { player, .. } => player.pause(),
-            Engine::Soloist { .. } => self.send(cmd("pause")),
-        }
+        self.send(cmd("pause"));
     }
 
     pub fn stop(&self) {
-        match self {
-            Engine::Librespot { player, .. } => player.stop(),
-            Engine::Soloist { .. } => self.send(cmd("pause")),
-        }
+        self.send(cmd("pause"));
     }
 
     /// Give up the Spotify Connect device, so Spotify (and Discord) show nothing playing.
@@ -129,26 +85,15 @@ impl Engine {
     }
 
     pub fn seek(&self, ms: u32) {
-        match self {
-            Engine::Librespot { player, .. } => player.seek(ms),
-            Engine::Soloist { .. } => {
-                let mut v = cmd("seek");
-                v["position_ms"] = ms.into();
-                self.send(v);
-            }
-        }
+        let mut v = cmd("seek");
+        v["position_ms"] = ms.into();
+        self.send(v);
     }
 
     pub fn set_volume(&self, pct: u32) {
-        let pct = pct.min(100);
-        match self {
-            Engine::Librespot { mixer, .. } => mixer.set_volume((pct * u16::MAX as u32 / 100) as u16),
-            Engine::Soloist { .. } => {
-                let mut v = cmd("set_volume");
-                v["volume"] = pct.into();
-                self.send(v);
-            }
-        }
+        let mut v = cmd("set_volume");
+        v["volume"] = pct.min(100).into();
+        self.send(v);
     }
 
     pub fn add_to_queue(&self, uri: &str) {
@@ -165,60 +110,18 @@ impl Engine {
     /// stays off: trill owns the play order, and a repeat restored from an old session loops
     /// the one-song context we play instead of taking the track we queue.
     pub fn set_repeat_track(&self, on: bool) {
-        if self.is_soloist() {
-            let mut v = cmd("set_repeat_track");
-            v["enabled"] = on.into();
-            self.send(v);
-            let mut v = cmd("set_repeat_context");
-            v["enabled"] = false.into();
-            self.send(v);
-        }
+        let mut v = cmd("set_repeat_track");
+        v["enabled"] = on.into();
+        self.send(v);
+        let mut v = cmd("set_repeat_context");
+        v["enabled"] = false.into();
+        self.send(v);
     }
 
     pub fn shutdown(&self) {
-        match self {
-            Engine::Librespot { player, .. } => player.stop(),
-            Engine::Soloist { pid, .. } => {
-                if let Some(pid) = pid {
-                    stop_process(*pid);
-                }
-            }
+        if let Some(pid) = self.pid {
+            stop_process(pid);
         }
-    }
-}
-
-/// Maps librespot player events, dropping stale ones from superseded load requests.
-#[derive(Default)]
-pub struct LibrespotEvents {
-    req_id: Option<u64>,
-}
-
-impl LibrespotEvents {
-    pub fn map(&mut self, ev: PlayerEvent) -> Option<EngineEvent> {
-        use PlayerEvent::*;
-        let ours = |id: u64| self.req_id.is_none_or(|r| r == id);
-        Some(match ev {
-            PlayRequestIdChanged { play_request_id } => {
-                self.req_id = Some(play_request_id);
-                return None;
-            }
-            Playing { play_request_id, position_ms, .. } if ours(play_request_id) => {
-                EngineEvent::Position { pos_ms: position_ms, playing: Some(true) }
-            }
-            Paused { play_request_id, position_ms, .. } if ours(play_request_id) => {
-                EngineEvent::Position { pos_ms: position_ms, playing: Some(false) }
-            }
-            Seeked { play_request_id, position_ms, .. } | PositionCorrection { play_request_id, position_ms, .. }
-                if ours(play_request_id) =>
-            {
-                EngineEvent::Position { pos_ms: position_ms, playing: None }
-            }
-            Stopped { play_request_id, .. } if ours(play_request_id) => EngineEvent::Stopped,
-            TimeToPreloadNextTrack { play_request_id, .. } if ours(play_request_id) => EngineEvent::PreloadNext,
-            EndOfTrack { play_request_id, .. } if ours(play_request_id) => EngineEvent::Ended,
-            Unavailable { play_request_id, .. } if ours(play_request_id) => EngineEvent::Unavailable,
-            _ => return None,
-        })
     }
 }
 
@@ -442,7 +345,7 @@ pub async fn start_soloist(opts: &SoloistOpts, ev_tx: UnboundedSender<EngineEven
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    Ok(Engine::Soloist { tx, pid })
+    Ok(Engine { tx, pid })
 }
 
 fn now_ms() -> i64 {
@@ -572,7 +475,7 @@ mod tests {
     #[test]
     fn repeat_keeps_soloist_context_repeat_off() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        Engine::Soloist { tx, pid: None }.set_repeat_track(true);
+        Engine { tx, pid: None }.set_repeat_track(true);
         let sent: Vec<Value> = std::iter::from_fn(|| rx.try_recv().ok()).map(|m| serde_json::from_str(&m).unwrap()).collect();
         assert_eq!(sent.len(), 2);
         assert!(sent[0]["command"] == "set_repeat_track" && sent[0]["enabled"] == true);

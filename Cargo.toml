@@ -42,10 +42,6 @@ native-tls = "0.2"
 tokio-native-tls = "0.3"
 openssl = "0.10"
 flate2 = "1"
-librespot-playback = { version = "0.8", default-features = false, features = ["native-tls", "pulseaudio-backend"] }
-
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-librespot-playback = { version = "0.8", default-features = false, features = ["native-tls", "rodio-backend"] }
 
 # macOS Now Playing (media keys, Control Center): Apple's MediaPlayer framework.
 [target.'cfg(target_os = "macos")'.dependencies]

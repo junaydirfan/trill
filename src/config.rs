@@ -6,8 +6,6 @@
 //! bitrate = 320          # 96 | 160 | 320
 //! client_id = <id>       # optional: your own Spotify app, used only for search
 //! audio_cache_mb = 0     # 0 disables the on-disk audio cache
-//! normalise = false
-//! backend = auto         # auto | soloist | librespot
 //! device_name = trill  # name shown in Spotify Connect device lists (Soloist)
 //! soloist_cache_mb = 200
 //! soloist_path =         # default: ~/.local/share/trill/soloist/soloist, then $PATH
@@ -15,7 +13,8 @@
 //! remap = right:enter left:backspace   # make one key act as another in the lists
 //! ```
 //!
-//! The Soloist API key is read from `$SOLOIST_API_KEY` or `~/.config/trill/soloist_api_key`.
+//! The Soloist API key is read from `$SOLOIST_API_KEY` or `~/.config/trill/soloist_api_key`;
+//! on first run trill asks for it and saves it there (see `setup.rs`).
 
 use std::{
     collections::HashMap,
@@ -26,19 +25,27 @@ use std::{
 };
 
 use crossterm::event::KeyCode;
-use librespot_playback::config::Bitrate;
 
 pub const SOLOIST_EXE: &str = if cfg!(windows) { "soloist.exe" } else { "soloist" };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Backend {
-    Auto,
-    Soloist,
-    Librespot,
+/// Streaming quality Soloist is asked for, in kbps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Bitrate {
+    B96,
+    B160,
+    #[default]
+    B320,
+}
+
+fn parse_bitrate(v: &str) -> Bitrate {
+    match v {
+        "96" => Bitrate::B96,
+        "160" => Bitrate::B160,
+        _ => Bitrate::B320,
+    }
 }
 
 pub struct Config {
-    pub backend: Backend,
     pub device_name: String,
     pub soloist_cache_mb: u64,
     pub soloist_path: Option<PathBuf>,
@@ -47,7 +54,6 @@ pub struct Config {
     pub bitrate: Bitrate,
     pub client_id: Option<String>,
     pub audio_cache_mb: u64,
-    pub normalise: bool,
     /// Run the PipeWire equalizer (default on; `eq = off` to skip it entirely).
     pub eq: bool,
     /// Album art in the terminal (default on; `art = off` to hide it).
@@ -81,64 +87,65 @@ fn xdg(var: &str, fallback: &str) -> PathBuf {
 
 impl Config {
     pub fn load() -> Self {
-        let config_dir = xdg("XDG_CONFIG_HOME", ".config");
-        let cache_dir = xdg("XDG_CACHE_HOME", ".cache");
-        let data_dir = xdg("XDG_DATA_HOME", ".local/share");
-        let mut cfg = Config {
-            backend: Backend::Auto,
+        let mut cfg = Config::defaults(
+            xdg("XDG_CONFIG_HOME", ".config"),
+            xdg("XDG_CACHE_HOME", ".cache"),
+            xdg("XDG_DATA_HOME", ".local/share"),
+        );
+        if let Ok(text) = fs::read_to_string(cfg.config_dir.join("config")) {
+            cfg.apply(&text);
+        }
+        cfg
+    }
+
+    fn defaults(config_dir: PathBuf, cache_dir: PathBuf, data_dir: PathBuf) -> Self {
+        Config {
             device_name: "trill".into(),
             soloist_cache_mb: 200,
             soloist_path: None,
             soloist_ws: None,
             data_dir,
-            bitrate: Bitrate::Bitrate320,
+            bitrate: Bitrate::B320,
             client_id: None,
             audio_cache_mb: 0,
-            normalise: false,
             eq: cfg!(target_os = "linux"), // PipeWire filter-chain; there is none on macOS
             art: true,
             mouse: true,
             remap: HashMap::new(),
             cache_dir,
             config_dir,
-        };
+        }
+    }
 
-        let Ok(text) = fs::read_to_string(cfg.config_dir.join("config")) else {
-            return cfg;
-        };
+    /// Settings from the config file's text. Unknown keys (including the removed `backend`
+    /// and `normalise`) are ignored.
+    fn apply(&mut self, text: &str) {
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or("").trim();
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim().trim_matches('"'));
             match k {
-                "bitrate" => {
-                    cfg.bitrate = match v {
-                        "96" => Bitrate::Bitrate96,
-                        "160" => Bitrate::Bitrate160,
-                        _ => Bitrate::Bitrate320,
-                    }
-                }
-                "client_id" if !v.is_empty() => cfg.client_id = Some(v.to_string()),
-                "audio_cache_mb" => cfg.audio_cache_mb = v.parse().unwrap_or(0),
-                "normalise" | "normalize" => cfg.normalise = v == "true",
-                "eq" => cfg.eq = !matches!(v, "off" | "false" | "no" | "0"),
-                "art" => cfg.art = !matches!(v, "off" | "false" | "no" | "0"),
-                "mouse" => cfg.mouse = !matches!(v, "off" | "false" | "no" | "0"),
-                "backend" => {
-                    cfg.backend = match v {
-                        "soloist" => Backend::Soloist,
-                        "librespot" => Backend::Librespot,
-                        _ => Backend::Auto,
-                    }
-                }
-                "device_name" if !v.is_empty() => cfg.device_name = v.to_string(),
-                "soloist_cache_mb" => cfg.soloist_cache_mb = v.parse().unwrap_or(200),
-                "soloist_path" if !v.is_empty() => cfg.soloist_path = Some(PathBuf::from(v)),
-                "soloist_ws" if !v.is_empty() => cfg.soloist_ws = Some(v.to_string()),
-                "remap" => cfg.remap = parse_remap(v),
+                "bitrate" => self.bitrate = parse_bitrate(v),
+                "client_id" if !v.is_empty() => self.client_id = Some(v.to_string()),
+                "audio_cache_mb" => self.audio_cache_mb = v.parse().unwrap_or(0),
+                "eq" => self.eq = !matches!(v, "off" | "false" | "no" | "0"),
+                "art" => self.art = !matches!(v, "off" | "false" | "no" | "0"),
+                "mouse" => self.mouse = !matches!(v, "off" | "false" | "no" | "0"),
+                "device_name" if !v.is_empty() => self.device_name = v.to_string(),
+                "soloist_cache_mb" => self.soloist_cache_mb = v.parse().unwrap_or(200),
+                "soloist_path" if !v.is_empty() => self.soloist_path = Some(PathBuf::from(v)),
+                "soloist_ws" if !v.is_empty() => self.soloist_ws = Some(v.to_string()),
+                "remap" => self.remap = parse_remap(v),
                 _ => {}
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn parse_for_test(text: &str) -> Self {
+        let none = PathBuf::from("/nonexistent/trill-test");
+        let mut cfg = Config::defaults(none.clone(), none.clone(), none);
+        cfg.apply(text);
         cfg
     }
 }
@@ -188,17 +195,6 @@ impl Config {
             .filter(|k| !k.is_empty())
     }
 
-    /// Why `backend = auto` fell back to librespot, if it did: shown when tracks get skipped.
-    pub fn soloist_missing(&self) -> Option<String> {
-        if self.backend != Backend::Auto || self.soloist_ws.is_some() {
-            return None;
-        }
-        if self.soloist_api_key().is_none() {
-            return Some(format!("no Soloist API key in {}", self.config_dir.join("soloist_api_key").display()));
-        }
-        self.soloist_bin().is_none().then(|| "Soloist isn't installed: quit and run trill --update-soloist".into())
-    }
-
     /// Where `--update-soloist` installs the binary.
     pub fn soloist_install_dir(&self) -> PathBuf {
         self.data_dir.join("soloist")
@@ -213,14 +209,6 @@ impl Config {
             return Some(local);
         }
         env::split_paths(&env::var_os("PATH")?).map(|d| d.join(SOLOIST_EXE)).find(|p| p.is_file())
-    }
-
-    pub fn use_soloist(&self) -> bool {
-        match self.backend {
-            Backend::Soloist => true,
-            Backend::Librespot => false,
-            Backend::Auto => self.soloist_ws.is_some() || (self.soloist_api_key().is_some() && self.soloist_bin().is_some()),
-        }
     }
 }
 
@@ -261,35 +249,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_windows_saved_key_and_says_what_is_missing() {
+    fn finds_windows_saved_key() {
         if env::var_os("SOLOIST_API_KEY").is_some() {
             return; // the env var wins over the file
         }
         let dir = env::temp_dir().join(format!("trill-test-key-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let cfg = Config {
-            backend: Backend::Auto,
-            device_name: "trill".into(),
-            soloist_cache_mb: 200,
-            soloist_path: Some(dir.join("no-such-soloist")),
-            soloist_ws: None,
-            data_dir: dir.clone(),
-            bitrate: Bitrate::Bitrate320,
-            client_id: None,
-            audio_cache_mb: 0,
-            normalise: false,
-            eq: false,
-            art: false,
-            mouse: false,
-            remap: HashMap::new(),
-            cache_dir: dir.clone(),
-            config_dir: dir.clone(),
-        };
-        assert!(cfg.soloist_missing().unwrap().starts_with("no Soloist API key in"));
+        let mut cfg = Config::parse_for_test("");
+        cfg.config_dir = dir.clone();
+        assert_eq!(cfg.soloist_api_key(), None);
         // Notepad on Windows: .txt added, byte-order mark, CRLF
         fs::write(dir.join("soloist_api_key.txt"), "\u{feff}spak_test\r\n").unwrap();
         assert_eq!(cfg.soloist_api_key().as_deref(), Some("spak_test"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignores_removed_settings() {
+        let cfg = Config::parse_for_test("backend = librespot\nnormalise = true\nbitrate = 160\n");
+        assert_eq!(cfg.bitrate, Bitrate::B160);
+    }
+
+    #[test]
+    fn parses_bitrate() {
+        assert_eq!(parse_bitrate("96"), Bitrate::B96);
+        assert_eq!(parse_bitrate("160"), Bitrate::B160);
+        assert_eq!(parse_bitrate("320"), Bitrate::B320);
+        assert_eq!(parse_bitrate("junk"), Bitrate::B320);
     }
 
     #[test]

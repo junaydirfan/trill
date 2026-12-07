@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use librespot_playback::config::Bitrate;
+use crate::config::Bitrate;
 
 pub const EQ_NODE: &str = "trill_eq";
 pub const BANDS: [u32; 10] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
@@ -356,9 +356,9 @@ pub fn write_soloist_prefs(data_dir: &Path, user: &str, crossfade_s: u32, bitrat
         .collect();
     // Spotify's quality enumeration: 4 = very high (320 kbps, verified), 3 = high, 2 = normal.
     let q = match bitrate {
-        Bitrate::Bitrate320 => 4,
-        Bitrate::Bitrate160 => 3,
-        Bitrate::Bitrate96 => 2,
+        Bitrate::B320 => 4,
+        Bitrate::B160 => 3,
+        Bitrate::B96 => 2,
     };
     lines.extend([
         "audio.crossfade_migrated_to_ps=false".into(),

@@ -21,6 +21,7 @@ mod theme;
 mod mpris;
 #[cfg(target_os = "linux")]
 mod relay;
+mod setup;
 mod ui;
 mod update;
 
@@ -28,12 +29,6 @@ use std::{env, fs, process::Command, sync::Arc, time::Duration};
 
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event};
 use librespot_core::{Session, SessionConfig, cache::Cache};
-use librespot_playback::{
-    audio_backend,
-    config::{AudioFormat, PlayerConfig},
-    mixer::{self, MixerConfig},
-    player::Player,
-};
 use tokio::{
     sync::{Mutex, mpsc},
     time::{MissedTickBehavior, interval, timeout},
@@ -43,7 +38,7 @@ use crate::{
     app::App,
     auth::WebToken,
     config::Config,
-    engine::{Engine, EngineEvent, LibrespotEvents, SoloistOpts},
+    engine::{Engine, EngineEvent, SoloistOpts},
 };
 
 // Spotify publishes Linux x86_64/arm64, Apple Silicon and Windows x86_64 builds (no Intel Mac one).
@@ -93,7 +88,7 @@ fn main() {
     }
     if has("-h") || has("--help") {
         println!("trill — lean terminal Spotify player (Premium required)\n");
-        println!("  trill                   start (first run opens a browser to log in)");
+        println!("  trill                   start (the first run walks you through setup)");
         println!("  trill --update          update trill to the latest release");
         println!("  trill --update-soloist  download/refresh Spotify's Soloist player (every <90 days)");
         println!("  trill --pair            pair Soloist once via the Spotify app on your phone");
@@ -120,6 +115,13 @@ fn main() {
     }
     if has("--pair") {
         std::process::exit(pair_soloist(&cfg));
+    }
+    // First run (or a step left unfinished): walk through what's missing. --preview plays nothing.
+    if !has("--preview") {
+        let code = setup::run(&cfg);
+        if code != 0 {
+            std::process::exit(code);
+        }
     }
     // Hidden diagnostics: which image protocol / font size this terminal reports.
     if has("--debug-term") {
@@ -247,11 +249,14 @@ fn pair_soloist(cfg: &Config) -> i32 {
     };
     let _ = fs::create_dir_all(&opts.data_dir);
     let _ = fs::create_dir_all(&opts.cache_dir);
+    let marker = setup::pairing_marker(cfg);
+    let _ = fs::write(&marker, "");
     println!("Pairing: open Spotify on your phone (same Wi-Fi), tap the devices icon,");
     println!("and pick “{}”. This window finishes by itself once paired.\n", opts.device_name);
     match opts.base_command().arg("-p").status() {
         Ok(s) if s.success() => {
-            println!("\nPaired. Run `trill`.");
+            let _ = fs::remove_file(&marker);
+            println!("\nPaired.");
             0
         }
         Ok(s) => {
@@ -383,7 +388,7 @@ async fn run(cfg: Config) -> i32 {
     // plays nothing, starts no Soloist and claims no MPRIS name, so it can run beside a real
     // trill (for screenshots and layout checks).
     let preview = env::args().position(|a| a == "--preview").map(|i| env::args().nth(i + 1).unwrap_or_default());
-    if cfg.use_soloist() && preview.is_none() {
+    if preview.is_none() {
         match soloist_opts(&cfg) {
             Ok(mut o) => {
                 o.pipewire_device = eq_sink.clone();
@@ -494,41 +499,7 @@ async fn run(cfg: Config) -> i32 {
         soloist = Some(opts);
         e
     } else {
-        let mixer = match mixer::find(None).map(|m| m(MixerConfig::default())) {
-            Some(Ok(m)) => m,
-            _ => {
-                eprintln!("couldn't create volume mixer");
-                return 1;
-            }
-        };
-        mixer.set_volume((saved_vol * u16::MAX as u32 / 100) as u16);
-        // The one backend in the build: PulseAudio on Linux, CoreAudio (rodio) on macOS.
-        let Some(backend) = audio_backend::find(None) else {
-            eprintln!("no audio backend in this build");
-            return 1;
-        };
-        let player_cfg = PlayerConfig {
-            bitrate: cfg.bitrate,
-            normalisation: cfg.normalise,
-            ..PlayerConfig::default()
-        };
-        let sink = eq_sink.clone();
-        let player = Player::new(player_cfg, session.clone(), mixer.get_soft_volume(), move || {
-            backend(sink, AudioFormat::default())
-        });
-        let mut rx = player.get_player_event_channel();
-        let tx = eng_tx.clone();
-        tokio::spawn(async move {
-            let mut map = LibrespotEvents::default();
-            while let Some(ev) = rx.recv().await {
-                if let Some(ev) = map.map(ev)
-                    && tx.send(ev).is_err()
-                {
-                    break;
-                }
-            }
-        });
-        Engine::Librespot { player, mixer }
+        Engine::idle() // --preview: plays nothing
     };
 
     // Hidden diagnostics: `trill --debug-lib <action> <args…>` exercises library writes.
@@ -737,7 +708,6 @@ async fn run(cfg: Config) -> i32 {
     {
         app.relay_on = relay.is_some();
     }
-    app.soloist_missing = cfg.soloist_missing();
     if let Some(o) = soloist.as_ref() {
         app.local_device = std::fs::read_to_string(o.data_dir.join(".device_id")).unwrap_or_default().trim().to_string();
     }
@@ -878,9 +848,6 @@ async fn run(cfg: Config) -> i32 {
             let s = Session::new(session_cfg.clone(), Some(cache.clone()));
             match timeout(Duration::from_secs(10), auth::reconnect(&s, &cache)).await {
                 Ok(Ok(())) => {
-                    if let Engine::Librespot { player, .. } = &app.engine {
-                        player.set_session(s.clone());
-                    }
                     app.session = s;
                     app.start_devices();
                     app.status = "Reconnected.".into();
@@ -895,7 +862,7 @@ async fn run(cfg: Config) -> i32 {
     // Pause and give up the Connect device before stopping Soloist, and wait for its reply
     // (at most 1.5 s): stopped straight away, Spotify and Discord kept showing the song playing.
     app.engine.stop();
-    if app.engine.is_soloist() {
+    if preview.is_none() {
         app.engine.deactivate();
         let _ = timeout(Duration::from_millis(1500), async {
             while let Some(ev) = eng_rx.recv().await {

@@ -196,7 +196,7 @@ impl App {
             return;
         }
         let on = !self.private_on();
-        let hide = cfg!(target_os = "linux") && self.engine.is_soloist();
+        let hide = cfg!(target_os = "linux");
         // Discord only notices a change of song or a pause: mid-song it would keep showing the
         // song after going private (once marked, nothing reaches it) and keep hiding it after
         // coming back. So pause while the flag says what Discord should see, then resume.
@@ -223,7 +223,7 @@ impl App {
     pub(super) fn apply_private(&mut self) {
         let (on, was) = (!self.private_on(), self.audio.private_until);
         self.set_private_until(if on { super::unix_now() + library::PRIVATE_SECS } else { 0 });
-        let hide = cfg!(target_os = "linux") && self.engine.is_soloist();
+        let hide = cfg!(target_os = "linux");
         self.status = match (on, hide, self.relay_on) {
             (true, true, false) => {
                 self.want_relay = true;

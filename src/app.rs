@@ -295,8 +295,6 @@ pub struct App {
     pub eq: Option<Eq>,
     /// `eq = off` in config disables the EQ entirely.
     pub eq_allowed: bool,
-    /// Why trill fell back to librespot instead of Soloist (auto backend), if it did.
-    pub soloist_missing: Option<String>,
     /// Where the playlist list is cached so the sidebar fills instantly on start.
     pub cache_dir: Option<std::path::PathBuf>,
     /// Where settings, the play log and "not interested" live.
@@ -377,7 +375,6 @@ pub struct App {
     ahead: Option<String>,
     vol: u32,
     vol_set_at: Instant,
-    skips: u32,
     pub shuffle: bool,
     /// Smart shuffle: a recommendation after every few songs (only with `shuffle`).
     pub smart: bool,
@@ -498,7 +495,6 @@ impl App {
             devices_task: None,
             local_device: String::new(),
             spotify_list: false,
-            soloist_missing: None,
             restart_at: None,
             private_shared: Arc::default(),
             relay_on: false,
@@ -532,7 +528,6 @@ impl App {
             ahead: None,
             vol,
             vol_set_at: Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap_or_else(Instant::now),
-            skips: 0,
             shuffle,
             smart: shuffle && smart,
             repeat,
@@ -984,16 +979,14 @@ impl App {
         self.pending_seek = None; // a resume belongs to the track it was set for
         self.reload_at = None;
         self.seeked = None;
-        if self.engine.is_soloist() && self.ahead.take().is_some() {
+        if self.ahead.take().is_some() {
             // Burn the pre-queued track so it can't play later; `play` follows immediately.
             self.engine.skip_next();
         }
         if !self.connect_play(&row) {
             self.engine.load(&row.uri);
         }
-        if self.engine.is_soloist() {
-            self.awaiting = Some((row.uri.clone(), Instant::now()));
-        }
+        self.awaiting = Some((row.uri.clone(), Instant::now()));
         self.pos_ms = 0;
         self.pos_at = Instant::now();
         self.now = Some(row);
@@ -1010,7 +1003,6 @@ impl App {
         self.spotify_list = self.plays_as_list(rows);
         self.recs.clear();
         self.reorder(Some(pos));
-        self.skips = 0;
         let row = self.at(self.order[self.cursor]).clone();
         self.load(row);
         if self.smart {
@@ -1105,10 +1097,8 @@ impl App {
         self.engine.stop();
         self.playing = false;
         self.pos_ms = 0;
-        if self.engine.is_soloist() {
-            // Soloist has moved on (autoplay at the end of the list): play ours again on Space.
-            self.reload_at = Some(0);
-        }
+        // Soloist has moved on (autoplay at the end of the list): play ours again on Space.
+        self.reload_at = Some(0);
     }
 
     fn toggle(&mut self) {
@@ -1239,8 +1229,7 @@ impl App {
     /// Returns when that should happen (None = nothing to do).
     pub fn end_deadline(&self) -> Option<Instant> {
         let lead_ms = 8_000 + self.audio.crossfade_s * 1000; // crossfade starts earlier
-        if !self.engine.is_soloist()
-            || self.remote().is_some()
+        if self.remote().is_some()
             || self.spotify_list
             || !self.playing
             || self.awaiting.is_some()
@@ -1283,10 +1272,6 @@ impl App {
                 EngineEvent::Position { .. }
                     | EngineEvent::TrackChanged(_)
                     | EngineEvent::Idle
-                    | EngineEvent::Stopped
-                    | EngineEvent::Ended
-                    | EngineEvent::Unavailable
-                    | EngineEvent::PreloadNext
             )
         {
             return false;
@@ -1302,9 +1287,6 @@ impl App {
                     return false; // belongs to the previous track
                 }
                 if let Some(p) = playing {
-                    if p {
-                        self.skips = 0;
-                    }
                     self.playing = p;
                 }
                 if self.stale_position(pos_ms) {
@@ -1382,35 +1364,6 @@ impl App {
                     self.playing = false;
                 }
             }
-            EngineEvent::Stopped => self.playing = false,
-            EngineEvent::PreloadNext => {
-                if let Some(r) = self.peek_next() {
-                    self.engine.preload(&r.uri);
-                }
-                return false;
-            }
-            EngineEvent::Ended => self.next(true),
-            EngineEvent::Unavailable => {
-                self.skips += 1;
-                if self.skips > 15 {
-                    self.stop();
-                    self.status = "Too many unavailable tracks in a row; stopped. (TRILL_LOG=debug to see why)".into();
-                } else {
-                    let title = self.now.as_ref().map_or_else(|| "track".into(), |r| r.title.clone());
-                    // Spotify refuses librespot on many accounts; say what Soloist still needs.
-                    self.status = match &self.soloist_missing {
-                        Some(why) => format!("Unavailable: {title}, skipping. Playing through librespot because {why}"),
-                        None => format!("Unavailable: {title}, skipping"),
-                    };
-                    // repeat-one would retry the same track forever
-                    if self.repeat == Repeat::One {
-                        self.stop();
-                        self.status = format!("Unavailable: {title}");
-                    } else {
-                        self.next(true);
-                    }
-                }
-            }
             EngineEvent::Volume(v) => {
                 // Soloist echoes volume changes late; don't let an old echo undo a keypress.
                 if self.vol_set_at.elapsed().as_millis() < 1500 || v.min(100) == self.vol {
@@ -1421,8 +1374,7 @@ impl App {
             }
             // Soloist crashed or was killed: start it again and carry on where it was.
             EngineEvent::Exited(m)
-                if self.engine.is_soloist()
-                    && Instant::now() >= self.quiet_until
+                if Instant::now() >= self.quiet_until
                     && self.restart_at.is_none()
                     && !m.contains("expired")
                     && self.revived_at.is_none_or(|t| t.elapsed().as_secs() >= 60) =>
@@ -1455,12 +1407,11 @@ impl App {
             }
             None if self.audio.is_flat() => self.status = format!("EQ: {}", self.audio.preset_name()),
             None if !self.eq_allowed => self.status = if cfg!(target_os = "linux") { "EQ is disabled (eq = off in config)" } else { "EQ needs PipeWire, which is Linux-only" }.into(),
-            None if self.engine.is_soloist() => {
+            None => {
                 // First non-flat setting: start the EQ and reroute the player (short restart).
                 self.restart_at = Some(Instant::now() + std::time::Duration::from_millis(900));
                 self.status = format!("EQ: {} (starting EQ…)", self.audio.preset_name());
             }
-            None => self.status = format!("EQ: {} — restart trill to apply", self.audio.preset_name()),
         }
     }
 
@@ -1470,10 +1421,6 @@ impl App {
     }
 
     fn cycle_crossfade(&mut self) {
-        if !self.engine.is_soloist() {
-            self.status = "Crossfade needs the Soloist engine".into();
-            return;
-        }
         self.audio.cycle_crossfade();
         self.audio.save();
         // debounce: tapping x a few times only restarts once

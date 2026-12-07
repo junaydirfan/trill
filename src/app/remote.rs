@@ -166,7 +166,7 @@ impl App {
             && Arc::ptr_eq(rows, &self.view.rows)
             && self.view.find.is_empty()
             && !self.smart
-            && (self.remote().is_some() || (self.engine.is_soloist() && !self.local_device.is_empty()))
+            && (self.remote().is_some() || !self.local_device.is_empty())
     }
 
     /// The Connect command that plays `row`: in the list it was picked from when that plays as
