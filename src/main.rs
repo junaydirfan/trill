@@ -162,6 +162,17 @@ fn main() {
     go();
 }
 
+// shortcut: only the librespot player block uses this; it goes with that block in Task 2.
+impl From<config::Bitrate> for librespot_playback::config::Bitrate {
+    fn from(b: config::Bitrate) -> Self {
+        match b {
+            config::Bitrate::B96 => Self::Bitrate96,
+            config::Bitrate::B160 => Self::Bitrate160,
+            config::Bitrate::B320 => Self::Bitrate320,
+        }
+    }
+}
+
 fn soloist_opts(cfg: &Config) -> Result<SoloistOpts, String> {
     let api_key = cfg.soloist_api_key().ok_or_else(|| {
         format!(
@@ -508,7 +519,7 @@ async fn run(cfg: Config) -> i32 {
             return 1;
         };
         let player_cfg = PlayerConfig {
-            bitrate: cfg.bitrate,
+            bitrate: cfg.bitrate.into(),
             normalisation: cfg.normalise,
             ..PlayerConfig::default()
         };

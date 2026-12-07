@@ -26,9 +26,25 @@ use std::{
 };
 
 use crossterm::event::KeyCode;
-use librespot_playback::config::Bitrate;
 
 pub const SOLOIST_EXE: &str = if cfg!(windows) { "soloist.exe" } else { "soloist" };
+
+/// Streaming quality Soloist is asked for, in kbps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Bitrate {
+    B96,
+    B160,
+    #[default]
+    B320,
+}
+
+fn parse_bitrate(v: &str) -> Bitrate {
+    match v {
+        "96" => Bitrate::B96,
+        "160" => Bitrate::B160,
+        _ => Bitrate::B320,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -91,7 +107,7 @@ impl Config {
             soloist_path: None,
             soloist_ws: None,
             data_dir,
-            bitrate: Bitrate::Bitrate320,
+            bitrate: Bitrate::B320,
             client_id: None,
             audio_cache_mb: 0,
             normalise: false,
@@ -111,13 +127,7 @@ impl Config {
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim().trim_matches('"'));
             match k {
-                "bitrate" => {
-                    cfg.bitrate = match v {
-                        "96" => Bitrate::Bitrate96,
-                        "160" => Bitrate::Bitrate160,
-                        _ => Bitrate::Bitrate320,
-                    }
-                }
+                "bitrate" => cfg.bitrate = parse_bitrate(v),
                 "client_id" if !v.is_empty() => cfg.client_id = Some(v.to_string()),
                 "audio_cache_mb" => cfg.audio_cache_mb = v.parse().unwrap_or(0),
                 "normalise" | "normalize" => cfg.normalise = v == "true",
@@ -274,7 +284,7 @@ mod tests {
             soloist_path: Some(dir.join("no-such-soloist")),
             soloist_ws: None,
             data_dir: dir.clone(),
-            bitrate: Bitrate::Bitrate320,
+            bitrate: Bitrate::B320,
             client_id: None,
             audio_cache_mb: 0,
             normalise: false,
@@ -290,6 +300,14 @@ mod tests {
         fs::write(dir.join("soloist_api_key.txt"), "\u{feff}spak_test\r\n").unwrap();
         assert_eq!(cfg.soloist_api_key().as_deref(), Some("spak_test"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_bitrate() {
+        assert_eq!(parse_bitrate("96"), Bitrate::B96);
+        assert_eq!(parse_bitrate("160"), Bitrate::B160);
+        assert_eq!(parse_bitrate("320"), Bitrate::B320);
+        assert_eq!(parse_bitrate("junk"), Bitrate::B320);
     }
 
     #[test]
