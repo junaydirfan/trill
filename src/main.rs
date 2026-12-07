@@ -249,10 +249,13 @@ fn pair_soloist(cfg: &Config) -> i32 {
     };
     let _ = fs::create_dir_all(&opts.data_dir);
     let _ = fs::create_dir_all(&opts.cache_dir);
+    let marker = setup::pairing_marker(cfg);
+    let _ = fs::write(&marker, "");
     println!("Pairing: open Spotify on your phone (same Wi-Fi), tap the devices icon,");
     println!("and pick “{}”. This window finishes by itself once paired.\n", opts.device_name);
     match opts.base_command().arg("-p").status() {
         Ok(s) if s.success() => {
+            let _ = fs::remove_file(&marker);
             println!("\nPaired.");
             0
         }

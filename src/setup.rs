@@ -5,7 +5,7 @@
 use std::{
     fs,
     io::{IsTerminal, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -25,7 +25,10 @@ pub fn missing(cfg: &Config) -> Vec<Step> {
     if cfg.soloist_ws.is_some() {
         return Vec::new();
     }
-    let paired = fs::read_dir(cfg.data_dir.join("soloist-data")).is_ok_and(|mut d| d.next().is_some());
+    // Soloist writes into its folder as soon as pairing starts, so a pairing cut short leaves
+    // the marker behind instead of counting as paired.
+    let paired = fs::read_dir(cfg.data_dir.join("soloist-data")).is_ok_and(|mut d| d.next().is_some())
+        && !pairing_marker(cfg).exists();
     [
         (cfg.soloist_api_key().is_none(), Step::Key),
         (cfg.soloist_bin().is_none(), Step::Soloist),
@@ -34,6 +37,11 @@ pub fn missing(cfg: &Config) -> Vec<Step> {
     .into_iter()
     .filter_map(|(needed, step)| needed.then_some(step))
     .collect()
+}
+
+/// Exists while a pairing is under way; `pair_soloist` removes it once paired.
+pub fn pairing_marker(cfg: &Config) -> PathBuf {
+    cfg.data_dir.join("soloist-pairing")
 }
 
 /// A pasted key, cleaned up; an error says what's wrong with it.
@@ -81,13 +89,26 @@ pub fn run(cfg: &Config) -> i32 {
             }
         };
         if code != 0 {
-            eprintln!("\nSetup stopped. Run trill again to carry on from this step.");
+            eprintln!("\n{}", stop_hint(step, &key_file));
             return code;
         }
         println!();
     }
     println!("All set. Starting trill.");
     0
+}
+
+/// What to do after `step` failed. A key that only looked right fails at pairing, and setup
+/// won't ask for it again while the file exists.
+fn stop_hint(step: &Step, key_file: &Path) -> String {
+    let again = "Setup stopped. Run trill again to carry on from this step.";
+    match step {
+        Step::Pair => format!(
+            "{again}\nIf Soloist said the key is wrong, delete {} and run trill again: it asks for the key.",
+            key_file.display()
+        ),
+        _ => again.into(),
+    }
 }
 
 fn ask_key(key_file: &Path) -> i32 {
@@ -129,9 +150,33 @@ fn save_key(path: &Path, key: &str) -> std::io::Result<()> {
     opts.open(path)?.write_all(format!("{key}\n").as_bytes())
 }
 
+#[derive(Debug, PartialEq)]
+enum Typed {
+    Char(char),
+    Backspace,
+    Enter,
+    Cancel,
+    Ignore,
+}
+
+/// One key while typing the secret. In raw mode a pasted line feed arrives as Ctrl-J (and a
+/// carriage return can as Ctrl-M): both end the line rather than becoming part of the key.
+fn key_action(k: crossterm::event::KeyEvent) -> Typed {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    match k.code {
+        KeyCode::Enter => Typed::Enter,
+        KeyCode::Char('j' | 'm') if ctrl => Typed::Enter,
+        KeyCode::Char('c') if ctrl => Typed::Cancel,
+        KeyCode::Backspace => Typed::Backspace,
+        KeyCode::Char(c) if !ctrl && !k.modifiers.contains(KeyModifiers::ALT) && !c.is_control() => Typed::Char(c),
+        _ => Typed::Ignore,
+    }
+}
+
 /// A line typed or pasted without showing it (a dot per character). None on Ctrl-C.
 fn read_secret(prompt: &str) -> Option<String> {
-    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
+    use crossterm::event::{Event, KeyEventKind, poll, read};
     let mut out = std::io::stdout();
     print!("{prompt}");
     let _ = out.flush();
@@ -139,25 +184,27 @@ fn read_secret(prompt: &str) -> Option<String> {
     let mut s = String::new();
     let done = loop {
         match read() {
-            Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => match k.code {
-                KeyCode::Enter => break true,
-                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break false,
-                KeyCode::Backspace => {
+            Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => match key_action(k) {
+                Typed::Enter => break true,
+                Typed::Cancel => break false,
+                Typed::Backspace => {
                     if s.pop().is_some() {
                         print!("\x08 \x08");
                     }
                 }
-                KeyCode::Char(c) => {
+                Typed::Char(c) => {
                     s.push(c);
                     print!("•");
                 }
-                _ => {}
+                Typed::Ignore => {}
             },
             Err(_) => break false,
             _ => {}
         }
         let _ = out.flush();
     };
+    // the rest of a pasted CRLF (or anything typed after Enter) mustn't reach the TUI later
+    while poll(std::time::Duration::ZERO).unwrap_or(false) && read().is_ok() {}
     let _ = crossterm::terminal::disable_raw_mode();
     println!();
     done.then_some(s)
@@ -223,6 +270,34 @@ mod tests {
         assert_eq!(missing(&cfg), [Step::Pair]); // empty folder: never paired
         fs::write(cfg.data_dir.join("soloist-data").join("x"), "").unwrap();
         assert_eq!(missing(&cfg), []);
+        // a pairing that was started but never finished
+        fs::write(pairing_marker(&cfg), "").unwrap();
+        assert_eq!(missing(&cfg), [Step::Pair]);
+        fs::remove_file(pairing_marker(&cfg)).unwrap();
+        assert_eq!(missing(&cfg), []);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keys_while_typing_the_secret() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let k = |c, m| key_action(KeyEvent::new(c, m));
+        assert_eq!(k(KeyCode::Enter, KeyModifiers::NONE), Typed::Enter);
+        // a pasted line feed or carriage return in raw mode
+        assert_eq!(k(KeyCode::Char('j'), KeyModifiers::CONTROL), Typed::Enter);
+        assert_eq!(k(KeyCode::Char('m'), KeyModifiers::CONTROL), Typed::Enter);
+        assert_eq!(k(KeyCode::Char('c'), KeyModifiers::CONTROL), Typed::Cancel);
+        assert_eq!(k(KeyCode::Char('a'), KeyModifiers::NONE), Typed::Char('a'));
+        assert_eq!(k(KeyCode::Char('A'), KeyModifiers::SHIFT), Typed::Char('A'));
+        assert_eq!(k(KeyCode::Char('x'), KeyModifiers::ALT), Typed::Ignore);
+        assert_eq!(k(KeyCode::Char('x'), KeyModifiers::CONTROL), Typed::Ignore);
+        assert_eq!(k(KeyCode::Backspace, KeyModifiers::NONE), Typed::Backspace);
+    }
+
+    #[test]
+    fn failed_pairing_points_at_the_key() {
+        let key = std::path::Path::new("/home/me/.config/trill/soloist_api_key");
+        assert!(stop_hint(&Step::Pair, key).contains("/home/me/.config/trill/soloist_api_key"));
+        assert_eq!(stop_hint(&Step::Soloist, key), "Setup stopped. Run trill again to carry on from this step.");
     }
 }
