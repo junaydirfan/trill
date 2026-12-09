@@ -133,7 +133,7 @@ To update: `cargo install trill` again, or `git pull` and build again. `cargo in
 - **Find in a list** (`F`): narrows the open list as you type, by title, artist or album.
 - **Sort** (`o`): newest first, playlist order, title, artist, album or length. Each list remembers its own.
 - **Search** (`/`): songs, albums, artists and playlists; `↑` brings back past searches.
-- **Edit as you listen:** like, save and follow (`f`), add to and remove from playlists (`A`, ✓ shows where it already is), remove from the open playlist (`D D`). Safe against edits made on your phone meanwhile.
+- **Edit as you listen:** like, save and follow (`f`), add to and remove from playlists (`A`, ✓ shows where it already is), remove from the open playlist (`D D`), create a playlist (`C`), rename one (`N`) or delete it (`D D` in the sidebar). Safe against edits made on your phone meanwhile.
 - **Queue** (`a`, `c`): songs you add play next and show `≡` in every list until they play; in the queue, `D D` takes one out and `K`/`J` move it up or down. While Spotify plays one of its lists, that's Spotify's own queue, the same one your phone shows.
 - **Private session** (`I`): Spotify's own, for your whole account. On Linux it also hides the song from Discord.
 - **Devices** (`d`): see every Spotify Connect device and move playback to one. While something else plays (your phone, a TV), trill shows it and its keys steer it: play/pause, skip, seek, volume, shuffle, repeat and the queue.
@@ -238,7 +238,8 @@ When a song ends, Soloist would play its own autoplay pick. To prevent that, tri
 |---|---|---|---|---|
 | `↑↓` `jk` `PgUp/PgDn` `g/G` | move | | `f` | like a song · save an album · follow an artist |
 | `Tab` `h` `l` | switch pane | | `A` | add to or remove from a playlist (✓ = already in it) |
-| `Enter` | play / open | | `D` `D` · `K` `J` | remove from the open playlist or the queue · move up / down in the queue |
+| `Enter` | play / open | | `D` `D` · `K` `J` | remove from the open playlist or the queue (in the sidebar: delete the playlist) · move up / down in the queue |
+| | | | `C` · `N` | new playlist · rename the highlighted or open playlist |
 | `Esc` `Backspace` | back (clears a find first) | | `X` | not interested (For You, ✦ songs) |
 | `Space` | play / pause | | `s` | shuffle ⇄: off → on → smart ⇄✦ |
 | `n` / `p` | next / previous | | `r` | repeat ↻: off → all → one ↻1 |

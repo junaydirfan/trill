@@ -7,7 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use http::{HeaderMap, HeaderValue, Method, header::CONTENT_TYPE};
 use librespot_core::{Error, Session, SpotifyId, error::ErrorKind};
 use librespot_protocol::playlist4_external::{
-    Add, ChangeInfo, Delta, Item, ItemAttributes, ListChanges, Op, Rem, SelectedListContent, op::Kind,
+    Add, ChangeInfo, CreateListReply, Delta, Item, ItemAttributes, ListAttributes, ListAttributesPartialState, ListChanges,
+    ListUpdateRequest, Op, Rem, SelectedListContent, UpdateListAttributes, op::Kind,
 };
 use protobuf::{CodedInputStream, CodedOutputStream, EnumOrUnknown, Message, MessageField};
 use serde_json::Value;
@@ -192,8 +193,8 @@ async fn fetch_playlist(session: &Session, uri: &str) -> Res<SelectedListContent
     SelectedListContent::parse_from_bytes(&bytes).map_err(e)
 }
 
-async fn send_changes(session: &Session, uri: &str, base_revision: Vec<u8>, op: Op) -> Res<()> {
-    let id = uri.rsplit(':').next().unwrap_or_default();
+/// `list`: "playlist/<id>" for a playlist, "user/<name>/rootlist" for the user's library list.
+async fn send_changes(session: &Session, list: &str, base_revision: Vec<u8>, op: Op) -> Res<()> {
     let mut info = ChangeInfo::new();
     info.set_user(session.username());
     info.set_timestamp(now_ms());
@@ -208,7 +209,7 @@ async fn send_changes(session: &Session, uri: &str, base_revision: Vec<u8>, op: 
         .spclient()
         .request(
             &Method::POST,
-            &format!("/playlist/v2/playlist/{id}/changes"),
+            &format!("/playlist/v2/{list}/changes"),
             Some(proto_headers("application/x-protobuf")),
             Some(&body),
         )
@@ -237,7 +238,83 @@ pub async fn playlist_add(session: &Session, playlist: &str, track: &str) -> Res
     let mut op = Op::new();
     op.kind = Some(EnumOrUnknown::new(Kind::ADD));
     op.add = MessageField::some(add);
-    send_changes(session, playlist, list.revision().to_vec(), op).await
+    send_changes(session, &list_path(playlist), list.revision().to_vec(), op).await
+}
+
+fn list_path(uri: &str) -> String {
+    format!("playlist/{}", uri.rsplit(':').next().unwrap_or_default())
+}
+
+fn rem_op(index: usize, uri: &str) -> Op {
+    let mut rem = Rem::new();
+    rem.set_from_index(index as i32);
+    rem.set_length(1);
+    rem.items.push(item(uri, false));
+    let mut op = Op::new();
+    op.kind = Some(EnumOrUnknown::new(Kind::REM));
+    op.rem = MessageField::some(rem);
+    op
+}
+
+/// Give a playlist a new name.
+pub async fn playlist_rename(session: &Session, playlist: &str, name: &str) -> Res<()> {
+    let list = fetch_playlist(session, playlist).await?;
+    let mut attrs = ListAttributes::new();
+    attrs.set_name(name.to_string());
+    let mut state = ListAttributesPartialState::new();
+    state.values = MessageField::some(attrs);
+    let mut update = UpdateListAttributes::new();
+    update.new_attributes = MessageField::some(state);
+    let mut op = Op::new();
+    op.kind = Some(EnumOrUnknown::new(Kind::UPDATE_LIST_ATTRIBUTES));
+    op.update_list_attributes = MessageField::some(update);
+    send_changes(session, &list_path(playlist), list.revision().to_vec(), op).await
+}
+
+/// Delete a playlist the way the apps do: take it out of the user's library list (for someone
+/// else's playlist that's unfollowing it). The rootlist is re-read so the index is current.
+pub async fn playlist_delete(session: &Session, playlist: &str) -> Res<()> {
+    let list = fetch_rootlist(session).await?;
+    let items = list.contents.as_ref().map(|c| &c.items[..]).unwrap_or_default();
+    let index = items.iter().position(|it| it.uri() == playlist).ok_or("it isn't in your library any more")?;
+    send_changes(session, &rootlist_path(session), list.revision().to_vec(), rem_op(index, playlist)).await
+}
+
+/// Make an empty playlist and put it at the top of the user's library list; returns its uri.
+pub async fn playlist_create(session: &Session, name: &str) -> Res<String> {
+    let mut attrs = ListAttributes::new();
+    attrs.set_name(name.to_string());
+    let mut info = ChangeInfo::new();
+    info.set_user(session.username());
+    info.set_timestamp(now_ms());
+    let mut req = ListUpdateRequest::new();
+    req.attributes = MessageField::some(attrs);
+    req.info = MessageField::some(info);
+    let body = req.write_to_bytes().map_err(e)?;
+    let reply = session
+        .spclient()
+        .request(&Method::POST, "/playlist/v2/playlist", Some(proto_headers("application/x-protobuf")), Some(&body))
+        .await
+        .map_err(e)?;
+    let uri = CreateListReply::parse_from_bytes(&reply).map_err(e)?.uri().to_string();
+    let root = fetch_rootlist(session).await?;
+    let mut add = Add::new();
+    add.items.push(item(&uri, true));
+    add.set_add_first(true);
+    let mut op = Op::new();
+    op.kind = Some(EnumOrUnknown::new(Kind::ADD));
+    op.add = MessageField::some(add);
+    send_changes(session, &rootlist_path(session), root.revision().to_vec(), op).await?;
+    Ok(uri)
+}
+
+async fn fetch_rootlist(session: &Session) -> Res<SelectedListContent> {
+    let bytes = session.spclient().get_rootlist(0, Some(1000)).await.map_err(e)?;
+    SelectedListContent::parse_from_bytes(&bytes).map_err(e)
+}
+
+fn rootlist_path(session: &Session) -> String {
+    format!("user/{}/rootlist", session.username())
 }
 
 /// Which of `playlists` already hold `track` (for the ✓ in "Add to playlist"); 16 fetched
@@ -264,14 +341,7 @@ pub async fn playlist_remove(session: &Session, playlist: &str, track: &str) -> 
     let list = fetch_playlist(session, playlist).await?;
     let items = list.contents.as_ref().map(|c| &c.items[..]).unwrap_or_default();
     let index = items.iter().position(|it| it.uri() == track).ok_or("song isn't in that playlist any more")?;
-    let mut rem = Rem::new();
-    rem.set_from_index(index as i32);
-    rem.set_length(1);
-    rem.items.push(item(track, false));
-    let mut op = Op::new();
-    op.kind = Some(EnumOrUnknown::new(Kind::REM));
-    op.rem = MessageField::some(rem);
-    send_changes(session, playlist, list.revision().to_vec(), op).await
+    send_changes(session, &list_path(playlist), list.revision().to_vec(), rem_op(index, track)).await
 }
 
 // ---------------------------------------------------------------- lyrics
