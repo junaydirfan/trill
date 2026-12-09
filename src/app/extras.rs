@@ -14,7 +14,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Size;
 use ratatui_image::{FilterType, Resize, picker::Picker, protocol::Protocol};
 
-use super::{App, Focus, Msg, SideKind};
+use super::{App, Focus, InputMode, Msg, SideKind};
 use crate::{
     api::{self, Kind, Row},
     discover::{self, FOR_YOU},
@@ -522,6 +522,76 @@ impl App {
         });
     }
 
+    /// The playlist `N` and sidebar `D` act on: the highlighted one in the sidebar, else the open one.
+    fn target_playlist(&self) -> Option<&super::SideItem> {
+        let uri = if self.focus == Focus::Side { &self.side.get(self.side_state.selected()?)?.uri } else { &self.view.uri };
+        self.side.iter().find(|s| &s.uri == uri && s.kind == SideKind::Playlist)
+    }
+
+    /// `N`: ask for a new name, starting from the old one.
+    pub(super) fn start_rename(&mut self) {
+        let Some(p) = self.target_playlist() else {
+            self.status = "Highlight or open one of your playlists to rename it.".into();
+            return;
+        };
+        if !p.editable {
+            self.status = format!("{} isn't yours to rename.", p.name);
+            return;
+        }
+        (self.renaming, self.input) = (p.uri.clone(), p.name.clone());
+        self.input_mode = InputMode::Rename;
+        self.focus = Focus::Input;
+    }
+
+    pub(super) fn rename_playlist(&mut self, new_name: String) {
+        let new_name = new_name.trim().to_string();
+        let uri = std::mem::take(&mut self.renaming);
+        let Some(name) = self.side.iter().find(|s| s.uri == uri).map(|s| s.name.clone()) else { return };
+        if new_name.is_empty() || new_name == name {
+            return;
+        }
+        self.status = format!("Renaming {name}…");
+        let (s, tx) = (self.session.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let res = library::playlist_rename(&s, &uri, &new_name).await;
+            let _ = tx.send(Msg::PlaylistMeta { uri, name, new_name: Some(new_name), res });
+        });
+    }
+
+    pub(super) fn create_playlist(&mut self, name: String) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.status = format!("Creating {name}…");
+        let (s, tx) = (self.session.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let res = library::playlist_create(&s, &name).await;
+            let _ = tx.send(Msg::PlaylistCreated { name, res });
+        });
+    }
+
+    /// Sidebar `D` twice within 4 s: delete the highlighted playlist (unfollow it if it isn't yours).
+    pub(super) fn delete_playlist(&mut self) {
+        let Some(p) = self.target_playlist() else {
+            self.status = "Highlight a playlist to delete it.".into();
+            return;
+        };
+        let (uri, name) = (p.uri.clone(), p.name.clone());
+        let confirmed = self.confirm_remove.take().is_some_and(|(u, at)| u == uri && at.elapsed() < Duration::from_secs(4));
+        if !confirmed {
+            self.status = format!("Delete {name} from your library? Press D again.");
+            self.confirm_remove = Some((uri, Instant::now()));
+            return;
+        }
+        self.status = format!("Deleting {name}…");
+        let (s, tx) = (self.session.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let res = library::playlist_delete(&s, &uri).await;
+            let _ = tx.send(Msg::PlaylistMeta { uri, name, new_name: None, res });
+        });
+    }
+
     /// `X` on a For You song or a ✦ smart-shuffle song: never suggest it again (kept in
     /// `not_interested`). It leaves For You at once; a ✦ song leaves the queue (and is skipped
     /// if it's playing).
@@ -860,6 +930,30 @@ impl App {
                         Err(_) => {}
                     }
                 }
+            }
+            Msg::PlaylistCreated { name, res: Err(e) } => self.status = format!("Couldn't create {name}: {e}"),
+            Msg::PlaylistCreated { name, res: Ok(uri) } => {
+                self.status = format!("Created {name}. A adds songs to it.");
+                // first after the pinned ones, where the apps show it too
+                let at = super::FIXED_SIDE + self.side[super::FIXED_SIDE..].iter().take_while(|s| s.pinned).count();
+                self.side.insert(at, super::SideItem { name, uri, kind: SideKind::Playlist, editable: true, pinned: false });
+                self.side_state.select(Some(at));
+            }
+            Msg::PlaylistMeta { name, res: Err(e), .. } => self.status = format!("Couldn't change {name}: {e}"),
+            Msg::PlaylistMeta { uri, name, new_name: Some(new_name), res: Ok(()) } => {
+                self.status = format!("Renamed {name} to {new_name}");
+                if self.view.uri == uri {
+                    self.view.title = new_name.clone();
+                }
+                if let Some(p) = self.side.iter_mut().find(|s| s.uri == uri) {
+                    p.name = new_name;
+                }
+            }
+            Msg::PlaylistMeta { uri, name, new_name: None, res: Ok(()) } => {
+                self.status = format!("Deleted {name}");
+                self.side.retain(|s| s.uri != uri);
+                let i = self.side_state.selected().unwrap_or(0).min(self.side.len() - 1);
+                self.side_state.select(Some(i));
             }
             Msg::PlaylistEdit { playlist, name, row, add, res } => match res {
                 Ok(()) if add => {

@@ -53,6 +53,10 @@ pub enum Msg {
     /// A newer trill release is out (its tag).
     Update(String),
     PlaylistEdit { playlist: String, name: String, row: Row, add: bool, res: Result<(), String> },
+    /// `N` / `D` on a playlist: renamed to `new_name`, or deleted when that's `None`.
+    PlaylistMeta { uri: String, name: String, new_name: Option<String>, res: Result<(), String> },
+    /// `C`: the new playlist's uri.
+    PlaylistCreated { name: String, res: Result<String, String> },
     /// Smart-shuffle recommendations for the list `list`.
     Recs { list: String, rows: Vec<Row> },
     /// The playlists (not already loaded) that hold the song "Add to playlist" is open for.
@@ -97,6 +101,10 @@ pub enum InputMode {
     Search,
     /// `F`: narrow the open list as you type.
     Find,
+    /// `N`: a new name for the playlist in `App::renaming`.
+    Rename,
+    /// `C`: the name of a new playlist.
+    Create,
 }
 
 /// Sleep timer steps for `z`; after the last comes "end of this song", then off.
@@ -343,6 +351,8 @@ pub struct App {
     pub focus: Focus,
     pub input: String,
     pub input_mode: InputMode,
+    /// The playlist `N` is renaming.
+    renaming: String,
     /// Which past search ↑/↓ brought back into the search box.
     history_at: Option<usize>,
     pub sleep: Option<SleepTimer>,
@@ -507,6 +517,7 @@ impl App {
             focus: Focus::Side,
             input: String::new(),
             input_mode: InputMode::Search,
+            renaming: String::new(),
             history_at: None,
             sleep: None,
             status: "Loading playlists…".into(),
@@ -1747,6 +1758,7 @@ impl App {
     /// the list (narrows it as you type; ↑↓ move in it).
     fn on_input_key(&mut self, k: KeyEvent) {
         let find = self.input_mode == InputMode::Find;
+        let search = self.input_mode == InputMode::Search;
         match k.code {
             KeyCode::Esc => {
                 self.focus = Focus::Main;
@@ -1758,12 +1770,15 @@ impl App {
             KeyCode::Enter => {
                 let q = std::mem::take(&mut self.input);
                 self.focus = Focus::Main;
-                if !find {
-                    self.search(q);
+                match self.input_mode {
+                    InputMode::Search => self.search(q),
+                    InputMode::Find => {}
+                    InputMode::Rename => self.rename_playlist(q),
+                    InputMode::Create => self.create_playlist(q),
                 }
             }
             KeyCode::Up | KeyCode::Down if find => self.move_sel(if k.code == KeyCode::Up { -1 } else { 1 }),
-            KeyCode::Up | KeyCode::Down => {
+            KeyCode::Up | KeyCode::Down if search => {
                 // ↑ goes back in time, ↓ forward; past the newest is an empty box again
                 let n = self.audio.searches.len();
                 self.history_at = match (k.code, self.history_at) {
@@ -2029,7 +2044,14 @@ impl App {
             KeyCode::Char('Y') => self.copy_link(true),
             KeyCode::Char('u') => self.open_home(false),
             KeyCode::Char('U') => self.open_home(true),
+            KeyCode::Char('D') if self.focus == Focus::Side => self.delete_playlist(),
             KeyCode::Char('D') => self.remove_from_playlist(),
+            KeyCode::Char('N') => self.start_rename(),
+            KeyCode::Char('C') => {
+                self.focus = Focus::Input;
+                self.input_mode = InputMode::Create;
+                self.input.clear();
+            }
             KeyCode::Char('K') => self.move_in_queue(true),
             KeyCode::Char('J') => self.move_in_queue(false),
             KeyCode::Char('L') => self.toggle_lyrics(),

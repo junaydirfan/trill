@@ -162,6 +162,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let text = match app.input_mode {
             InputMode::Search => format!(" Search: {}", app.input),
             InputMode::Find => format!(" Find in {}: {}", app.view.title, app.input),
+            InputMode::Rename => format!(" Rename to: {}", app.input),
+            InputMode::Create => format!(" New playlist: {}", app.input),
         };
         let x = bottom.x + text.chars().count() as u16;
         f.render_widget(Paragraph::new(text).fg(accent()), bottom);
@@ -658,6 +660,7 @@ const HELP: [(&str, &[(&str, &str)]); 4] = [
         ("a", "add to queue (≡ marks queued songs)"),
         ("A", "add to / remove from a playlist"),
         ("D D", "remove from the playlist · queue"),
+        ("C  N  D D", "playlist: new · rename · delete"),
         ("K J", "move up / down in the queue"),
         ("y  Y", "copy link: highlighted · open list"),
         ("I", "private session ⊘ on / off (6 h)"),
@@ -841,7 +844,7 @@ mod tests {
 
     #[test]
     fn help_shows_every_key() {
-        for (w, h) in [(120, 40), (60, 44)] {
+        for (w, h) in [(120, 40), (60, 45)] {
             let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
             let remap = [(crossterm::event::KeyCode::Right, crossterm::event::KeyCode::Enter)].into();
             t.draw(|f| { super::draw_help(f, &remap); }).unwrap();
