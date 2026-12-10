@@ -297,6 +297,8 @@ pub async fn playlist_create(session: &Session, name: &str) -> Res<String> {
         .await
         .map_err(e)?;
     let uri = CreateListReply::parse_from_bytes(&reply).map_err(e)?.uri().to_string();
+    // The create call ignores the name it's sent; set it the way `N` renames.
+    playlist_rename(session, &uri, name).await?;
     let root = fetch_rootlist(session).await?;
     let mut add = Add::new();
     add.items.push(item(&uri, true));
