@@ -297,8 +297,6 @@ pub async fn playlist_create(session: &Session, name: &str) -> Res<String> {
         .await
         .map_err(e)?;
     let uri = CreateListReply::parse_from_bytes(&reply).map_err(e)?.uri().to_string();
-    // The create call ignores the name it's sent; set it the way `N` renames.
-    playlist_rename(session, &uri, name).await?;
     let root = fetch_rootlist(session).await?;
     let mut add = Add::new();
     add.items.push(item(&uri, true));
@@ -307,6 +305,9 @@ pub async fn playlist_create(session: &Session, name: &str) -> Res<String> {
     op.kind = Some(EnumOrUnknown::new(Kind::ADD));
     op.add = MessageField::some(add);
     send_changes(session, &rootlist_path(session), root.revision().to_vec(), op).await?;
+    // The create call ignores the name it's sent; set it the way `N` renames. Last, so a
+    // failure leaves an untitled playlist in the library rather than one nobody can see.
+    playlist_rename(session, &uri, name).await?;
     Ok(uri)
 }
 
