@@ -300,6 +300,10 @@ impl App {
             self.status = "No song to open the album or artist of.".into();
             return;
         };
+        self.open_home_of(uri, artist);
+    }
+
+    pub(super) fn open_home_of(&mut self, uri: String, artist: bool) {
         self.status = format!("Opening the {}…", if artist { "artist" } else { "album" });
         let (s, tx) = (self.session.clone(), self.tx.clone());
         tokio::spawn(async move {
@@ -320,6 +324,10 @@ impl App {
             self.status = "Nothing to like.".into();
             return;
         };
+        self.like_row(row);
+    }
+
+    pub(super) fn like_row(&mut self, row: Row) {
         let liked = !self.liked.contains(&row.uri);
         // Optimistic: the ♥ flips immediately; undone if Spotify says no.
         self.apply_like(&row, liked);

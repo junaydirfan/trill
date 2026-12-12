@@ -120,6 +120,25 @@ pub struct SleepTimer {
     pub until: Option<Instant>,
 }
 
+/// Something on the bottom two lines a click presses; each does what its key does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Button {
+    Prev,
+    Toggle,
+    Next,
+    /// ♥ / ♡ beside the playing song: like or unlike it (not the highlighted row, as `f` does)
+    Like,
+    /// the playing song's title: show it in its list (`w`)
+    Song,
+    /// its artist: open the artist page (`U`, for the playing song)
+    Artist,
+    Search,
+    Queue,
+    Lyrics,
+    Eq,
+    Keys,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Repeat {
     Off,
@@ -419,6 +438,8 @@ pub struct App {
     pub bar_area: Rect,
     /// The device, "vol" and the ⇄ ↻ ⊘ icons on the now-playing line, clicked like their keys.
     pub flag_areas: [Rect; 5],
+    /// The transport, ♥, title and artist on the now-playing line and the toolbar under it.
+    pub buttons: Vec<(Rect, Button)>,
     /// The open volume slider's bar (for clicks and drags).
     pub vol_bar: Rect,
     /// The open EQ panel or playlist picker: its whole box, and its list rows with their scroll.
@@ -561,6 +582,7 @@ impl App {
             main_area: Rect::default(),
             bar_area: Rect::default(),
             flag_areas: [Rect::default(); 5],
+            buttons: Vec::new(),
             vol_bar: Rect::default(),
             popup_area: Rect::default(),
             popup_rows: (Rect::default(), 0),
@@ -1721,6 +1743,8 @@ impl App {
                 {
                     let ms = (pos.0 - self.bar_area.x) as u64 * len as u64 / self.bar_area.width as u64;
                     self.seek_to(ms as u32);
+                } else if let Some(&(_, b)) = self.buttons.iter().find(|(r, _)| r.contains(pos.into())) {
+                    self.press(b);
                 } else if let Some(i) = self.flag_areas.iter().position(|r| r.contains(pos.into())) {
                     self.on_key(KeyEvent::new(KeyCode::Char(['d', 'v', 's', 'r', 'I'][i]), KeyModifiers::NONE));
                 } else {
@@ -1731,6 +1755,50 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    /// A click on a button: the function its key calls, so `remap =` can't send it elsewhere.
+    fn press(&mut self, b: Button) {
+        match b {
+            Button::Prev => self.prev(),
+            Button::Toggle => self.toggle(),
+            Button::Next => self.next(false),
+            Button::Like => {
+                if let Some(r) = self.now.clone() {
+                    self.like_row(r);
+                }
+            }
+            Button::Song => self.jump_to_now(),
+            Button::Artist => {
+                if let Some(uri) = self.now.as_ref().map(|r| r.uri.clone()) {
+                    self.open_home_of(uri, true);
+                }
+            }
+            Button::Search => self.start_search(),
+            Button::Queue => self.open_queue(),
+            Button::Lyrics => self.toggle_lyrics(),
+            Button::Eq => self.eq_panel = Some(0),
+            Button::Keys => self.help_open = true,
+        }
+    }
+
+    /// `/`: the search box on the bottom line.
+    fn start_search(&mut self) {
+        self.focus = Focus::Input;
+        self.input_mode = InputMode::Search;
+        self.input.clear();
+        self.history_at = None;
+    }
+
+    /// `c`: the queue, with the playing song in it.
+    fn open_queue(&mut self) {
+        self.lyrics_open = false;
+        if let Some(i) = self.side.iter().position(|s| s.kind == SideKind::Queue) {
+            self.side_state.select(Some(i));
+            self.back.clear();
+            self.show_queue();
+            self.focus = Focus::Main;
+        }
     }
 
     /// A click or drag on the open volume slider: the bar's left end is 0%, its right end 100%.
@@ -1957,12 +2025,7 @@ impl App {
                     self.focus = Focus::Side;
                 }
             }
-            KeyCode::Char('/') => {
-                self.focus = Focus::Input;
-                self.input_mode = InputMode::Search;
-                self.input.clear();
-                self.history_at = None;
-            }
+            KeyCode::Char('/') => self.start_search(),
             KeyCode::Char('F') if self.view.uri == "trill:queue" || self.view.uri.is_empty() => {
                 self.status = "Open a list to find songs in it.".into();
             }
@@ -2016,16 +2079,7 @@ impl App {
                 self.save_prefs();
                 self.engine.set_repeat_track(self.repeat == Repeat::One);
             }
-            KeyCode::Char('c') => {
-                // jump to the queue / now playing
-                self.lyrics_open = false;
-                if let Some(i) = self.side.iter().position(|s| s.kind == SideKind::Queue) {
-                    self.side_state.select(Some(i));
-                    self.back.clear();
-                    self.show_queue();
-                    self.focus = Focus::Main;
-                }
-            }
+            KeyCode::Char('c') => self.open_queue(),
             KeyCode::Char('R') => {
                 if self.focus == Focus::Side || self.view.uri.is_empty() {
                     self.status = "Reloading playlists…".into();
