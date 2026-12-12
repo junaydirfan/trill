@@ -255,7 +255,7 @@ When a song ends, Soloist would play its own autoplay pick. To prevent that, tri
 | `y` / `Y` | copy the link of the highlighted item / the open list | | `?` | every key |
 | `q` `Ctrl-C` | quit (pauses first, so Spotify and Discord stop showing the song) | | `d` | devices: play on your phone, TV or another computer |
 
-**Mouse:** click a sidebar entry to open it, a song to select it, double-click to play, click the progress bar or a line of synced lyrics to seek, and scroll the pane under the pointer. Click ⇄, ↻ or ⊘ to toggle them. Click `devices` to pick where it plays, `vol` for a volume slider (click or drag it, or use the wheel); the wheel over `vol` turns the volume too. In the playlist picker and the EQ panel, click to pick; a click outside closes them. To select text, hold `Shift` while dragging (`Option` in iTerm2, `Fn` in Apple's Terminal), or set `mouse = off`.
+**Mouse:** click a sidebar entry to open it, a song to select it, double-click to play, click the progress bar or a line of synced lyrics to seek, and scroll the pane under the pointer. Click ⇄, ↻ or ⊘ to toggle them. The now-playing line has ⏮ ⏸ ⏭ buttons and a ♡ to like the song; click its title to show it in its list, its artist to open the artist. On the bottom line (80 columns or wider), `/ search`, `c queue`, `L lyrics`, `E eq` and `? keys` are buttons too, labelled with their keys. Click `devices` to pick where it plays, `vol` for a volume slider (click or drag it, or use the wheel); the wheel over `vol` turns the volume too. In the playlist picker and the EQ panel, click to pick; a click outside closes them. To select text, hold `Shift` while dragging (`Option` in iTerm2, `Fn` in Apple's Terminal), or set `mouse = off`.
 </details>
 
 ## Details

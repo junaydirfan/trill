@@ -13,7 +13,7 @@ use ratatui_image::Image;
 
 use crate::{
     api::{self, Kind},
-    app::{App, Focus, InputMode, LyricsState, Repeat},
+    app::{App, Button, Focus, InputMode, LyricsState, Repeat},
     theme::{self, accent, grad, on_accent},
     audio::{BANDS, MAX_DB},
 };
@@ -88,6 +88,7 @@ fn block(title: &str, focused: bool) -> Block<'_> {
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     theme::set(theme::colors(app.theme, app.tint.as_ref().and_then(|t| t.1)));
+    app.buttons.clear();
     let [body, now, bottom] = Layout::vertical([Constraint::Min(5), Constraint::Length(2), Constraint::Length(1)]).areas(f.area());
     // Narrow terminals: the sidebar only takes room while it has focus (Tab shows it).
     let side_w = if f.area().width < 70 && app.focus != Focus::Side { 0 } else { (f.area().width / 4).clamp(18, 32) };
@@ -169,13 +170,20 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         f.render_widget(Paragraph::new(text).fg(accent()), bottom);
         f.set_cursor_position((x.min(bottom.right().saturating_sub(1)), bottom.y));
     } else {
-        f.render_widget(Paragraph::new(format!(" {}", app.status)).dim(), bottom);
+        let mut status = bottom;
         if let Some(tag) = &app.update {
             let note = format!("trill {tag} is out: quit and run trill --update ");
             let w = (note.chars().count() as u16).min(bottom.width);
             let area = Rect { x: bottom.right() - w, width: w, ..bottom };
             f.render_widget(Paragraph::new(note).fg(accent()), area);
+        } else if bottom.width >= 80 {
+            let bar = toolbar(app);
+            let w = bar.iter().map(|(s, _)| s.width() as u16).sum::<u16>();
+            let area = Rect { x: bottom.right() - w, width: w, ..bottom };
+            f.render_widget(Paragraph::new(place(bar, area, &mut app.buttons)), area);
+            status.width -= w + 1;
         }
+        f.render_widget(Paragraph::new(clip(&format!(" {}", app.status), status.width as usize)).dim(), status);
     }
 }
 
@@ -429,6 +437,59 @@ fn now_flags(app: &App) -> Line<'static> {
     Line::from(s)
 }
 
+/// `s` cut to `w` columns, ending in "…" when cut.
+fn clip(s: &str, w: usize) -> String {
+    if Span::raw(s).width() <= w {
+        return s.to_string();
+    }
+    let (mut out, mut used) = (String::new(), 0);
+    for c in s.chars() {
+        let cw = Span::raw(c.to_string()).width();
+        if used + cw + 1 > w {
+            break;
+        }
+        (used, out) = (used + cw, out + &c.to_string());
+    }
+    out + "…"
+}
+
+/// Clickable spans laid out from the left of `area`: their line, with where each button
+/// landed added to `buttons` (cut at the edge, as the line is).
+fn place(parts: Vec<(Span<'static>, Option<Button>)>, area: Rect, buttons: &mut Vec<(Rect, Button)>) -> Line<'static> {
+    let mut x = area.x;
+    let mut spans = Vec::new();
+    for (s, b) in parts {
+        let w = (s.width() as u16).min(area.right().saturating_sub(x));
+        if let Some(b) = b
+            && w > 0
+        {
+            buttons.push((Rect { x, width: w, height: 1, ..area }, b));
+        }
+        x += w;
+        spans.push(s);
+    }
+    Line::from(spans)
+}
+
+/// The bottom line's right end: a few things worth a click, each with its key, so the
+/// mouse teaches the keys. Lit while open.
+fn toolbar(app: &App) -> Vec<(Span<'static>, Option<Button>)> {
+    let items = [
+        ("/", "search", Button::Search, false),
+        ("c", "queue", Button::Queue, app.view.uri == "trill:queue" && !app.lyrics_open),
+        ("L", "lyrics", Button::Lyrics, app.lyrics_open),
+        ("E", "eq", Button::Eq, app.eq_panel.is_some()),
+        ("?", "keys", Button::Keys, app.help_open),
+    ];
+    let mut out = Vec::new();
+    for (key, what, b, lit) in items {
+        let label = if lit { Style::new().fg(accent()).bold() } else { Style::new().dim() };
+        out.push((Span::styled(format!(" {key} "), Style::new().fg(accent()).bold()), Some(b)));
+        out.push((Span::styled(format!("{what} "), label), Some(b)));
+    }
+    out
+}
+
 /// Where the last five spans of `flags` (the device, "vol" and the ⇄ ↻ ⊘ icons) land when
 /// right-aligned in `area`.
 /// shortcut: none when the flags don't fit (narrow terminals); clicks there do nothing.
@@ -523,24 +584,32 @@ fn draw_now(f: &mut Frame, app: &mut App, now: Rect) {
     let flags = now_flags(app);
     match &app.now {
         Some(r) => {
-            let icon = if app.playing { "▶" } else { "⏸" };
-            let heart = match (app.liked.contains(&r.uri), app.is_rec(&r.uri)) {
-                (true, _) => " ♥",
-                (false, true) => " ✦",
-                _ => "",
+            // buttons show what a click does: ⏸ while playing, ▶ while paused
+            let icon = if app.playing { "⏸" } else { "▶" };
+            let (heart, lit) = match (app.liked.contains(&r.uri), app.is_rec(&r.uri)) {
+                (true, _) => ("♥", true),
+                (false, true) => ("✦", true),
+                _ => ("♡", false),
             };
             // the flags keep their full width; the title gives way first
             let [l, rt] = Layout::horizontal([Constraint::Min(10), Constraint::Length((flags.width() as u16).min(line1.width / 2))]).areas(line1);
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(format!(" {icon} "), Style::new().fg(accent()).bold()),
-                    Span::styled(r.title.as_str(), Style::new().fg(accent()).bold()),
-                    Span::styled(heart, Style::new().fg(accent())),
-                    Span::raw("  "),
-                    Span::styled(r.artist.as_str(), Style::new().dim()),
-                ])),
+            let line = place(
+                vec![
+                    (Span::raw(" "), None),
+                    (Span::styled("⏮ ", Style::new()), Some(Button::Prev)),
+                    (Span::styled(format!("{icon} "), Style::new().fg(accent()).bold()), Some(Button::Toggle)),
+                    (Span::styled("⏭ ", Style::new()), Some(Button::Next)),
+                    (Span::raw(" "), None),
+                    (Span::styled(r.title.clone(), Style::new().fg(accent()).bold()), Some(Button::Song)),
+                    (Span::raw(" "), None),
+                    (Span::styled(format!("{heart} "), if lit { Style::new().fg(accent()) } else { Style::new().dim() }), Some(Button::Like)),
+                    (Span::raw(" "), None),
+                    (Span::styled(r.artist.clone(), Style::new().dim()), Some(Button::Artist)),
+                ],
                 l,
+                &mut app.buttons,
             );
+            f.render_widget(Paragraph::new(line), l);
             app.flag_areas = flag_areas(&flags, rt);
             f.render_widget(Paragraph::new(flags).right_aligned(), rt);
             let pos = app.position_ms().min(r.duration_ms);
@@ -840,6 +909,22 @@ mod tests {
         assert_eq!((dev.x, dev.width, vol.x, vol.width), (12, 9, 21, 9));
         assert_eq!((sh.x, sh.width, rp.x, rp.width, pv.x, pv.width, pv.y), (30, 3, 33, 4, 37, 3, 3));
         assert_eq!(super::flag_areas(&flags, Rect::new(0, 3, 10, 1)), [Rect::default(); 5], "doesn't fit");
+    }
+
+    #[test]
+    fn buttons_are_clickable_where_drawn() {
+        use super::{Button, Rect, Span};
+        let mut hits = Vec::new();
+        let parts = vec![(Span::raw(" "), None), (Span::raw("⏮ "), Some(Button::Prev)), (Span::raw("⏸ "), Some(Button::Toggle)), (Span::raw("a long title"), Some(Button::Song))];
+        let line = super::place(parts, Rect::new(5, 2, 10, 1), &mut hits);
+        assert_eq!(line.spans.len(), 4);
+        assert_eq!(hits, vec![(Rect::new(6, 2, 2, 1), Button::Prev), (Rect::new(8, 2, 2, 1), Button::Toggle), (Rect::new(10, 2, 5, 1), Button::Song)], "the title is cut at the edge");
+    }
+
+    #[test]
+    fn clips_status_with_an_ellipsis() {
+        assert_eq!(super::clip("short", 10), "short");
+        assert_eq!(super::clip("a longer line", 6), "a lon…");
     }
 
     #[test]
