@@ -154,7 +154,7 @@ impl App {
         let Some(rows) = self.cache.get_mut(uri) else { return };
         f(Arc::make_mut(rows));
         if let Some(d) = self.cache_dir.as_deref() {
-            api::write_list_cache(d, uri, rows);
+            api::save_list_cache(d, uri, rows.clone());
         }
         if self.view.uri == uri {
             let sel = self.view.state.selected();
@@ -533,7 +533,8 @@ impl App {
     /// The playlist `N` and sidebar `D` act on: the highlighted one in the sidebar, else the open one.
     fn target_playlist(&self) -> Option<&super::SideItem> {
         let uri = if self.focus == Focus::Side { &self.side.get(self.side_state.selected()?)?.uri } else { &self.view.uri };
-        self.side.iter().find(|s| &s.uri == uri && s.kind == SideKind::Playlist)
+        // pinned folders sit in the sidebar as playlists too, but can't be renamed or deleted here
+        self.side.iter().find(|s| &s.uri == uri && s.kind == SideKind::Playlist && !s.uri.starts_with("spotify:folder:"))
     }
 
     /// `N`: ask for a new name, starting from the old one.
@@ -625,9 +626,13 @@ impl App {
             if self.now.as_ref().is_some_and(|n| n.uri == row.uri) {
                 self.next(false);
             }
-            // later in the play order: take it out (the entry at the cursor is what plays now)
-            if let Some(p) = self.order.iter().position(|&o| o == idx).filter(|&p| p > self.cursor) {
+            // take it out of the play order, so `p` can't bring it back either (the entry at the
+            // cursor is what plays now)
+            if let Some(p) = self.order.iter().position(|&o| o == idx).filter(|&p| p != self.cursor) {
                 self.order.remove(p);
+                if p < self.cursor {
+                    self.cursor -= 1;
+                }
             }
             self.refresh_queue_view();
         }
@@ -638,6 +643,13 @@ impl App {
 
     pub(super) fn toggle_lyrics(&mut self) {
         self.lyrics_open = !self.lyrics_open;
+        if self.lyrics_open {
+            self.focus = Focus::Main;
+            // lyrics that failed (say the network blinked) are fetched again
+            if self.lyrics.as_ref().is_some_and(|l| matches!(l.state, LyricsState::Failed(_))) {
+                self.lyrics = None;
+            }
+        }
         if self.lyrics_open && self.now.is_none() {
             self.status = "Play something to see its lyrics.".into();
         }
@@ -654,7 +666,7 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => -1,
             KeyCode::PageDown => 10,
             KeyCode::PageUp => -10,
-            KeyCode::Enter | KeyCode::Tab | KeyCode::Char('h') | KeyCode::Char('l') => return true,
+            KeyCode::Enter => return true,
             _ => return false,
         };
         if let Some(slot) = self.lyrics.as_mut()
@@ -864,7 +876,8 @@ impl App {
             Msg::PlayAll(Err(e)) => self.status = format!("Couldn't load everything: {e}"),
             Msg::PlayAll(Ok(rows)) => {
                 let n = rows.len();
-                self.play_list(&Arc::new(rows), 0);
+                let first = if self.shuffle { (self.rand() % n as u64) as usize } else { 0 };
+                self.play_list(&Arc::new(rows), first);
                 self.status = format!("Playing all {n} tracks");
             }
             Msg::Lyrics { uri, res } => {
@@ -990,21 +1003,28 @@ impl App {
                     }
                 }
             },
-            Msg::Recs { list, rows } => {
-                if !self.smart || list != self.ctx_src.0 || !self.recs.is_empty() {
+            Msg::Recs { seq, rows } => {
+                if seq != self.recs_gen {
                     return;
                 }
-                if rows.is_empty() {
-                    self.status = "Spotify has no recommendations for this list.".into();
+                self.recs_wait = false;
+                if !self.smart {
                     return;
                 }
-                let have: HashSet<&str> = self.ctx.iter().map(|r| r.uri.as_str()).collect();
+                // the list, and ✦ songs already had, stay out (a top-up often repeats some)
+                let had: HashSet<&str> = self.ctx.iter().chain(&self.recs).map(|r| r.uri.as_str()).collect();
                 let mut seen = HashSet::new();
-                let recs: Vec<Row> = rows
+                let fresh: Vec<Row> = rows
                     .into_iter()
-                    .filter(|r| !have.contains(r.uri.as_str()) && !self.not_interested.contains(&r.uri) && seen.insert(r.uri.clone()))
+                    .filter(|r| !had.contains(r.uri.as_str()) && !self.not_interested.contains(&r.uri) && seen.insert(r.uri.clone()))
                     .collect();
-                self.recs = recs;
+                if fresh.is_empty() {
+                    if self.recs.is_empty() {
+                        self.status = "Spotify has no recommendations for this list.".into();
+                    }
+                    return;
+                }
+                self.recs.extend(fresh);
                 self.weave();
                 self.refresh_queue_view();
             }

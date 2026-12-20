@@ -175,7 +175,8 @@ impl App {
         let list = self.ctx_src.0.as_str();
         let in_list = self.spotify_list && self.ctx.iter().any(|r| r.uri == row.uri);
         let sort = if sortable(list) { spotify_sort(self.sort_for(list)) } else { None };
-        let (shuffle, _, repeat) = self.shown_modes();
+        // here, trill's own setting: Spotify's may be left over from the list played before
+        let (shuffle, _, repeat) = if self.remote().is_none() { (self.shuffle, false, self.repeat) } else { self.shown_modes() };
         let o = devices::PlayOpts { sort, shuffle, repeat_context: repeat == Repeat::All, repeat_track: repeat == Repeat::One };
         devices::play(in_list.then_some(list), &row.uri, o)
     }
@@ -258,7 +259,7 @@ impl App {
         match (self.connect.shuffle, self.smart) {
             (false, _) => self.spotify_shuffle(true),
             (true, false) if self.remote().is_none() => {
-                self.smart = true;
+                (self.shuffle, self.smart) = (true, true);
                 self.save_prefs();
                 self.status = "Smart shuffle: starts with the next song you pick (Spotify is playing this list)".into();
                 true

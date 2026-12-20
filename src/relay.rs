@@ -455,7 +455,10 @@ fn trust_dir(dir: &Path, ca: &X509) -> Res<PathBuf> {
     for entry in fs::read_dir("/etc/ssl/certs").map_err(|err| format!("no system certificates: {err}"))?.flatten() {
         let name = entry.file_name();
         let s = name.to_string_lossy();
-        let hashed = s.len() >= 10 && s[..8].bytes().all(|b| b.is_ascii_hexdigit()) && s.as_bytes()[8] == b'.' && s[9..].bytes().all(|b| b.is_ascii_digit());
+        let hashed = {
+            let b = s.as_bytes(); // bytes: a name with non-ASCII in it can't split a char
+            b.len() >= 10 && b[..8].iter().all(u8::is_ascii_hexdigit) && b[8] == b'.' && b[9..].iter().all(u8::is_ascii_digit)
+        };
         if hashed && std::os::unix::fs::symlink(entry.path(), certs.join(&name)).is_ok() {
             linked += 1;
         }

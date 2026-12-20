@@ -57,8 +57,8 @@ pub enum Msg {
     PlaylistMeta { uri: String, name: String, new_name: Option<String>, res: Result<(), String> },
     /// `C`: the new playlist's uri.
     PlaylistCreated { name: String, res: Result<String, String> },
-    /// Smart-shuffle recommendations for the list `list`.
-    Recs { list: String, rows: Vec<Row> },
+    /// Smart-shuffle recommendations for the playing list. `seq` is the `recs_gen` the fetch was started for; older answers are dropped.
+    Recs { seq: u64, rows: Vec<Row> },
     /// The playlists (not already loaded) that hold the song "Add to playlist" is open for.
     Holding { track: String, playlists: Vec<String> },
     /// Spotify Connect: the account's devices and what plays on them, on every change.
@@ -69,12 +69,14 @@ pub enum Msg {
     Transfer(Result<(), String>),
 }
 
-/// Put one of `recs` after every 3 entries of `order[from..]`; leftovers aren't used.
-fn weave(order: &mut Vec<usize>, from: usize, mut recs: std::ops::Range<usize>) {
+/// Put one of `recs` after every 3 entries of `order[from..]` (after the last one when fewer
+/// than 3 are left); leftovers stay in `recs` for later.
+fn weave(order: &mut Vec<usize>, from: usize, recs: &mut impl Iterator<Item = usize>) {
     let tail = order.split_off(from.min(order.len()));
+    let (short, last) = (tail.len() < 3, tail.len().saturating_sub(1));
     for (i, t) in tail.into_iter().enumerate() {
         order.push(t);
-        if i % 3 == 2
+        if (i % 3 == 2 || short && i == last)
             && let Some(r) = recs.next()
         {
             order.push(r);
@@ -203,13 +205,19 @@ fn sortable(uri: &str) -> bool {
     uri.starts_with("spotify:playlist:") || uri.contains(":collection")
 }
 
-/// The rows of `all` that match `find` (case-insensitive, in title, artist or album).
-fn found(all: &Rows, find: &str) -> Rows {
+/// Each row's title, artist and album, lowercased once per list so `F` doesn't per key.
+fn haystack(all: &[Row]) -> Vec<String> {
+    all.iter().map(|r| format!("{}\u{1}{}\u{1}{}", r.title, r.artist, r.album).to_lowercase()).collect()
+}
+
+/// The rows of `all` that match `find` (case-insensitive, in title, artist or album); `hay`
+/// is `haystack(all)`.
+fn found(all: &Rows, hay: &[String], find: &str) -> Rows {
     if find.is_empty() {
         return all.clone();
     }
     let q = find.to_lowercase();
-    Arc::new(all.iter().filter(|r| [&r.title, &r.artist, &r.album].iter().any(|f| f.to_lowercase().contains(&q))).cloned().collect())
+    Arc::new(all.iter().zip(hay).filter(|(_, h)| h.contains(&q)).map(|(r, _)| r.clone()).collect())
 }
 
 /// How Spotify compares names when it sorts a list, so a sorted list plays in the order shown:
@@ -336,6 +344,10 @@ pub struct App {
     pub eq_panel: Option<usize>,
     /// `?`: the key help pane is open; any key closes it.
     pub help_open: bool,
+    /// Lines scrolled down in help, for terminals too short to show it all.
+    pub help_scroll: u16,
+    /// `F`'s lowercased rows (see `find_in`).
+    find_hay: Option<(std::sync::Weak<Vec<Row>>, Vec<String>)>,
     /// `v` or a click on "vol": the volume slider is open.
     pub vol_open: bool,
     /// `d`: the device picker is open, with this device selected.
@@ -384,6 +396,12 @@ pub struct App {
     ctx: Rows,
     /// Smart-shuffle recommendations, kept apart so a big list isn't copied to add them.
     recs: Vec<Row>,
+    /// How many of `recs` have gone into `order` (each goes in once).
+    recs_used: usize,
+    /// Bumped for every new playing list and every fetch, so only the latest answer counts.
+    recs_gen: u64,
+    /// A recommendations fetch is on its way.
+    recs_wait: bool,
     /// The list the playing context came from (uri, title), for `w`.
     ctx_src: (String, String),
     /// `w` opened that list: select the playing song once it's shown.
@@ -447,6 +465,8 @@ pub struct App {
     pub popup_rows: (Rect, usize),
     /// Last click on a table row (when, row), to spot a double-click.
     last_click: Option<(Instant, usize)>,
+    /// The pane the pointer was last over: focus follows it when it crosses into the other one.
+    hover: Option<Focus>,
     /// "Add to playlist" popup.
     pub chooser: Option<Chooser>,
     /// From `remap =` in the config: in the lists, this key acts as that one.
@@ -520,6 +540,8 @@ impl App {
             update: None,
             eq_panel: None,
             help_open: false,
+            help_scroll: 0,
+            find_hay: None,
             vol_open: false,
             devices_open: None,
             connect: Default::default(),
@@ -546,6 +568,9 @@ impl App {
             quit: false,
             ctx: Arc::new(Vec::new()),
             recs: Vec::new(),
+            recs_used: 0,
+            recs_gen: 0,
+            recs_wait: false,
             ctx_src: (String::new(), String::new()),
             jump: false,
             order: Vec::new(),
@@ -587,6 +612,7 @@ impl App {
             popup_area: Rect::default(),
             popup_rows: (Rect::default(), 0),
             last_click: None,
+            hover: None,
             chooser: None,
             remap: HashMap::new(),
             confirm_remove: None,
@@ -699,7 +725,7 @@ impl App {
         let (all, sort) = sorted(self.sort_for(&uri), &uri, rows);
         // a fresh copy of the list on screen keeps what it's narrowed to
         let find = if self.view.uri == uri { std::mem::take(&mut self.view.find) } else { String::new() };
-        let rows = found(&all, &find);
+        let rows = self.find_in(&all, &find);
         let sel = if rows.is_empty() { None } else { Some(0) };
         self.view = View { uri, title, rows, all, find, state: TableState::default().with_selected(sel), sort };
         // `w` opened the list, but the song has since left it
@@ -865,7 +891,7 @@ impl App {
                         let old = self.cache.insert(uri.clone(), rows.clone());
                         let changed = !old.as_deref().is_some_and(|o| same_rows(o, &rows));
                         if changed && let Some(d) = self.cache_dir.as_deref() {
-                            api::write_list_cache(d, &uri, &rows);
+                            api::save_list_cache(d, &uri, rows.clone());
                         }
                         if big {
                             // Loading a big list decodes megabytes of protobuf that is freed
@@ -975,11 +1001,26 @@ impl App {
         }
     }
 
-    /// Smart shuffle: one recommendation after every 3 songs still to come.
+    /// Smart shuffle: one recommendation not used yet after every 3 songs still to come.
     fn weave(&mut self) {
-        if self.smart {
-            let n = self.ctx.len();
-            weave(&mut self.order, self.cursor + 1, n..n + self.recs.len());
+        if !self.smart {
+            return;
+        }
+        let n = self.ctx.len();
+        let mut fresh = (n + self.recs_used..n + self.recs.len()).filter(|&i| !self.not_interested.contains(&self.recs[i - n].uri)).peekable();
+        weave(&mut self.order, self.cursor + 1, &mut fresh);
+        self.recs_used = fresh.peek().map_or(self.recs.len(), |&i| i - n);
+    }
+
+    /// Smart shuffle ran out of ✦ songs ahead in a long list: fetch more, from the song playing.
+    fn top_up_recs(&mut self) {
+        if !self.smart || self.spotify_list || self.recs_wait || self.recs.is_empty() || self.recs_used < self.recs.len() {
+            return;
+        }
+        let n = self.ctx.len();
+        let ahead = self.order.get(self.cursor + 1..).unwrap_or_default();
+        if ahead.len() >= 3 && !ahead.iter().any(|&o| o >= n) {
+            self.fetch_recs();
         }
     }
 
@@ -993,12 +1034,17 @@ impl App {
         self.ctx.get(i).unwrap_or_else(|| &self.recs[i - self.ctx.len()])
     }
 
-    fn fetch_recs(&self) {
-        let (s, tx, list) = (self.session.clone(), self.tx.clone(), self.ctx_src.0.clone());
+    /// The first fetch for a list uses the list's own radio; a top-up, the playing song's.
+    fn fetch_recs(&mut self) {
+        let list = if self.recs.is_empty() { self.ctx_src.0.clone() } else { String::new() };
+        let (s, tx) = (self.session.clone(), self.tx.clone());
         let Some(track) = self.now.as_ref().or(self.ctx.first()).map(|r| r.uri.clone()) else { return };
+        self.recs_gen += 1;
+        self.recs_wait = true;
+        let seq = self.recs_gen;
         tokio::spawn(async move {
             let rows = api::recommendations(&s, &list, &track).await;
-            let _ = tx.send(Msg::Recs { list, rows });
+            let _ = tx.send(Msg::Recs { seq, rows });
         });
     }
 
@@ -1007,6 +1053,7 @@ impl App {
             self.connect_play(&row);
             (self.pos_ms, self.pos_at, self.playing) = (0, Instant::now(), true);
             self.now = Some(row);
+            self.refresh_queue_view();
             return;
         }
         self.pending_seek = None; // a resume belongs to the track it was set for
@@ -1023,6 +1070,7 @@ impl App {
         self.pos_ms = 0;
         self.pos_at = Instant::now();
         self.now = Some(row);
+        self.refresh_queue_view();
     }
 
     /// Play `rows[idx]`, making the track rows of that list the playback context.
@@ -1035,6 +1083,8 @@ impl App {
         self.ctx_src = (self.view.uri.clone(), self.view.title.clone());
         self.spotify_list = self.plays_as_list(rows);
         self.recs.clear();
+        (self.recs_used, self.recs_wait) = (0, false);
+        self.recs_gen += 1;
         self.reorder(Some(pos));
         let row = self.at(self.order[self.cursor]).clone();
         self.load(row);
@@ -1102,11 +1152,13 @@ impl App {
                 self.pos_ms = 0;
                 self.pos_at = Instant::now();
                 self.now = Some(r);
+                self.refresh_queue_view();
             }
             Some(r) => self.load(r),
             None if auto => self.stop(),
             None => {}
         }
+        self.top_up_recs();
     }
 
     fn prev(&mut self) {
@@ -1117,7 +1169,10 @@ impl App {
             self.seek_to(0);
             return;
         }
-        if self.cursor > 0 {
+        let in_order = self.order.get(self.cursor).map(|&o| &self.at(o).uri);
+        if self.now.as_ref().is_some_and(|n| Some(&n.uri) != in_order) {
+            // a queued song (or one picked elsewhere) is playing: back to the list's song before it
+        } else if self.cursor > 0 {
             self.cursor -= 1;
         } else if self.repeat == Repeat::All {
             self.cursor = self.order.len() - 1;
@@ -1251,7 +1306,10 @@ impl App {
         self.audio.smart = self.smart;
         self.audio.repeat = self.repeat as u8;
         self.audio.sort = self.sort as u8;
-        self.audio.art = self.art_on;
+        // without an image-capable terminal art_on is false whatever was saved: keep that
+        if self.img_picker.is_some() {
+            self.audio.art = self.art_on;
+        }
         self.audio.theme = self.theme;
         self.audio.tint = self.tint.as_ref().and_then(|t| t.1).or(self.audio.tint);
         self.audio.save();
@@ -1366,6 +1424,8 @@ impl App {
                             self.now = Some(r);
                             self.pos_ms = 0;
                             self.pos_at = Instant::now();
+                            self.refresh_queue_view();
+                            self.top_up_recs();
                         }
                         Some(r) => self.load(r), // plan changed since we queued it
                         None => self.stop(),
@@ -1596,6 +1656,8 @@ impl App {
         self.weave();
         if self.smart && self.recs.is_empty() && !self.ctx.is_empty() {
             self.fetch_recs();
+        } else {
+            self.top_up_recs(); // ✦ songs heard before the reshuffle don't come back
         }
         self.refresh_queue_view();
         self.status = match (self.shuffle, self.smart) {
@@ -1674,12 +1736,24 @@ impl App {
         let modal = self.help_open || self.eq_panel.is_some() || self.chooser.is_some() || self.vol_open || self.devices_open.is_some();
         match m.kind {
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let up = m.kind == MouseEventKind::ScrollUp;
                 if self.help_open {
+                    self.key_as_is(if up { KeyCode::Up } else { KeyCode::Down });
+                    return true;
+                }
+                // typing a search: ↑↓ there would swap in past searches over what's typed
+                if self.focus == Focus::Input && self.input_mode != InputMode::Find {
                     return false;
                 }
                 // the wheel over "vol" turns the volume, slider open or not
                 if !modal && self.flag_areas[1].contains(pos.into()) {
-                    self.change_volume(m.kind == MouseEventKind::ScrollUp);
+                    self.change_volume(up);
+                    return true;
+                }
+                // over the progress bar it seeks, 5 s a step
+                if !modal && self.now.is_some() && self.bar_area.contains(pos.into()) {
+                    let ms = self.position_ms() as i64 + if up { 5000 } else { -5000 };
+                    self.seek_to(ms.max(0) as u32);
                     return true;
                 }
                 if !modal && self.focus != Focus::Input {
@@ -1690,15 +1764,23 @@ impl App {
                     }
                 }
                 // as arrow keys, so popups and the lyrics view scroll the way they already do
-                let code = if m.kind == MouseEventKind::ScrollDown { KeyCode::Down } else { KeyCode::Up };
-                self.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+                self.key_as_is(if up { KeyCode::Up } else { KeyCode::Down });
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                // a double click is two clicks on the same row of the same list; a click
+                // anywhere else in between starts over
+                let last_click = self.last_click.take();
+                // a click on the lists while narrowing one with F ends the typing, as Enter would
+                let ended_find = !modal && self.focus == Focus::Input && self.input_mode == InputMode::Find;
+                if ended_find {
+                    self.input.clear();
+                    self.focus = Focus::Main;
+                }
                 if self.help_open {
                     self.help_open = false;
                 } else if modal && !self.popup_area.contains(pos.into()) {
                     // a click outside a popup closes it, like Esc
-                    self.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                    self.key_as_is(KeyCode::Esc);
                 } else if self.vol_open {
                     return self.vol_from_x(pos);
                 } else if modal {
@@ -1708,10 +1790,11 @@ impl App {
                         None => BANDS.len(),
                     };
                     let Some(i) = popup_row(self.popup_rows, len, pos) else { return false };
+                    self.last_click = last_click;
                     if self.devices_open.is_some() {
                         self.devices_open = Some(i);
                         if self.double_click(i) {
-                            self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                            self.key_as_is(KeyCode::Enter);
                         }
                     } else if self.eq_panel.is_some() {
                         self.eq_panel = Some(i);
@@ -1720,7 +1803,7 @@ impl App {
                             c.sel = i;
                         }
                         if self.double_click(i) {
-                            self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                            self.key_as_is(KeyCode::Enter);
                         }
                     }
                 } else if self.focus == Focus::Input {
@@ -1735,6 +1818,7 @@ impl App {
                 {
                     self.focus = Focus::Main;
                     self.view.state.select(Some(i));
+                    self.last_click = last_click;
                     if self.double_click(i) {
                         self.activate();
                     }
@@ -1746,15 +1830,38 @@ impl App {
                 } else if let Some(&(_, b)) = self.buttons.iter().find(|(r, _)| r.contains(pos.into())) {
                     self.press(b);
                 } else if let Some(i) = self.flag_areas.iter().position(|r| r.contains(pos.into())) {
-                    self.on_key(KeyEvent::new(KeyCode::Char(['d', 'v', 's', 'r', 'I'][i]), KeyModifiers::NONE));
+                    self.key_as_is(KeyCode::Char(['d', 'v', 's', 'r', 'I'][i]));
                 } else {
-                    return false;
+                    return ended_find;
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) if self.vol_open => return self.vol_from_x(pos),
+            // Focus follows the pointer, but only when it crosses into the other pane: a pointer
+            // resting in one never undoes Tab, and moving within a pane (one event per cell)
+            // costs two rectangle checks and no frame.
+            MouseEventKind::Moved => {
+                let pane = if self.side_area.contains(pos.into()) {
+                    Focus::Side
+                } else if self.main_area.contains(pos.into()) {
+                    Focus::Main
+                } else {
+                    return false; // borders, art, the now-playing line: not a crossing
+                };
+                if self.hover.replace(pane) == Some(pane) || modal || self.focus == Focus::Input || self.focus == pane {
+                    return false;
+                }
+                self.focus = pane;
+            }
             _ => return false,
         }
         true
+    }
+
+    /// A key made by the mouse: what the key itself does, whatever `remap =` says.
+    fn key_as_is(&mut self, code: KeyCode) {
+        let remap = std::mem::take(&mut self.remap);
+        self.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        self.remap = remap;
     }
 
     /// A click on a button: the function its key calls, so `remap =` can't send it elsewhere.
@@ -1778,7 +1885,7 @@ impl App {
             Button::Queue => self.open_queue(),
             Button::Lyrics => self.toggle_lyrics(),
             Button::Eq => self.eq_panel = Some(0),
-            Button::Keys => self.help_open = true,
+            Button::Keys => (self.help_open, self.help_scroll) = (true, 0),
         }
     }
 
@@ -1809,7 +1916,8 @@ impl App {
             return false;
         }
         let pct = vol_at(bar, x);
-        if pct != self.vol {
+        // against what's shown (a remote device's volume): a drag sends only real changes
+        if pct != self.volume_pct() {
             self.set_volume(pct);
         }
         true
@@ -1874,9 +1982,24 @@ impl App {
     }
 
     /// Narrow the open list to the rows matching `find` (empty: show it all again).
+    /// `found`, with the haystack of `all` made once and kept while `F` narrows the same list.
+    /// The `Weak` keeps the list's address from being reused, so a match means the same list.
+    fn find_in(&mut self, all: &Rows, find: &str) -> Rows {
+        if find.is_empty() {
+            return all.clone();
+        }
+        if self.find_hay.as_ref().is_none_or(|(w, _)| w.as_ptr() != Arc::as_ptr(all)) {
+            self.find_hay = Some((Arc::downgrade(all), haystack(all)));
+        }
+        found(all, self.find_hay.as_ref().map_or(&[][..], |h| &h.1[..]), find)
+    }
+
     fn set_find(&mut self, find: String) {
         let keep = self.view.state.selected().and_then(|i| self.view.rows.get(i)).map(|r| r.uri.clone());
-        self.view.rows = found(&self.view.all, &find);
+        self.view.rows = self.find_in(&self.view.all.clone(), &find);
+        if find.is_empty() {
+            self.find_hay = None; // done finding: don't keep it around
+        }
         self.view.find = find;
         let i = keep.and_then(|k| self.view.rows.iter().position(|r| r.uri == k)).unwrap_or(0);
         self.view.state.select((!self.view.rows.is_empty()).then_some(i));
@@ -1961,7 +2084,14 @@ impl App {
             return;
         }
         if self.help_open {
-            self.help_open = false;
+            // ↑↓ scroll help when it doesn't fit (the drawing keeps it in range); other keys close
+            match k.code {
+                KeyCode::Down | KeyCode::Char('j') => self.help_scroll = self.help_scroll.saturating_add(1),
+                KeyCode::Up | KeyCode::Char('k') => self.help_scroll = self.help_scroll.saturating_sub(1),
+                KeyCode::PageDown => self.help_scroll = self.help_scroll.saturating_add(10),
+                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
+                _ => self.help_open = false,
+            }
             return;
         }
         if let Some(band) = self.eq_panel {
@@ -1986,7 +2116,8 @@ impl App {
             }
             return;
         }
-        if self.lyrics_open && self.focus != Focus::Input && self.on_lyrics_key(k) {
+        // the lyrics take the keys while focus is on them (Tab or the pointer reaches the sidebar)
+        if self.lyrics_open && (self.focus == Focus::Main || k.code == KeyCode::Esc) && self.on_lyrics_key(k) {
             return;
         }
         if self.focus == Focus::Input {
@@ -2110,7 +2241,7 @@ impl App {
             KeyCode::Char('J') => self.move_in_queue(false),
             KeyCode::Char('L') => self.toggle_lyrics(),
             KeyCode::Char('i') => self.toggle_art(),
-            KeyCode::Char('?') => self.help_open = true,
+            KeyCode::Char('?') => (self.help_open, self.help_scroll) = (true, 0),
             _ => {}
         }
     }
@@ -2189,11 +2320,18 @@ mod tests {
     fn smart_shuffle_mixes_after_the_cursor() {
         // 8 songs (0..8) with 2 recommendations (8, 9); song at position 1 is playing.
         let mut order: Vec<usize> = (0..8).collect();
-        weave(&mut order, 2, 8..10);
+        let mut recs = 8..11;
+        weave(&mut order, 2, &mut recs);
         assert_eq!(order, [0, 1, 2, 3, 4, 8, 5, 6, 7, 9]);
-        let mut short = vec![0, 1];
-        weave(&mut short, 5, 2..4);
-        assert_eq!(short, [0, 1]);
+        assert_eq!(recs.next(), Some(10), "the one left over waits for later");
+        // nothing left to play after the cursor: nothing to mix in
+        let mut done = vec![0, 1];
+        weave(&mut done, 5, &mut (2..4));
+        assert_eq!(done, [0, 1]);
+        // fewer than 3 songs to come still get one, at the end
+        let mut short = vec![0, 1, 2];
+        weave(&mut short, 1, &mut (3..5));
+        assert_eq!(short, [0, 1, 2, 3]);
     }
 
     fn row(title: &str, artist: &str, album: &str, ms: u32, added: u64) -> api::Row {

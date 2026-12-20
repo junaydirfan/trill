@@ -63,6 +63,10 @@ pub struct Row {
 
 pub type Rows = Arc<Vec<Row>>;
 
+/// Spotify's DJ: in the library like a playlist, but its songs and voice come from a service
+/// only Spotify's apps use, so trill can't play it and leaves it out.
+const DJ: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
+
 /// Sidebar views of the library sets (":collection" makes them sortable like Liked Songs).
 pub const SAVED_ALBUMS: &str = "trill:collection:albums";
 pub const FOLLOWED_ARTISTS: &str = "trill:collection:artists";
@@ -82,6 +86,7 @@ pub fn read_playlist_cache(dir: &std::path::Path) -> Option<Vec<(String, String,
             let mut f = l.splitn(4, '\t');
             Some((f.next()?.to_string(), f.next()?.to_string(), f.next() == Some("1"), f.next() == Some("1")))
         })
+        .filter(|p| p.0 != DJ)
         .collect();
     (!list.is_empty()).then_some(list)
 }
@@ -168,8 +173,8 @@ async fn rootlist(session: &Session) -> Res<Vec<(String, String, bool, Vec<Strin
                 folders.pop();
                 continue;
             }
-            if !uri.starts_with("spotify:playlist:") && !uri.contains(":playlist:") {
-                continue; // anything odd
+            if (!uri.starts_with("spotify:playlist:") && !uri.contains(":playlist:")) || uri == DJ {
+                continue; // anything odd, and DJ
             }
             let meta = contents.meta_items.get(i);
             let name = meta.and_then(|m| m.attributes.as_ref()).map(|a| a.name().to_string()).unwrap_or_default();
@@ -856,6 +861,32 @@ fn parse_list_line(l: &str) -> Option<Row> {
         members: members.into(),
         plays,
     })
+}
+
+/// `write_list_cache` on a thread of its own, so a big list (Liked Songs: ~1.5 ms and 0.8 MB of
+/// text) doesn't hold up keys. Writes happen in order; of several waiting for one list, only the
+/// newest. The thread starts with the first write and sleeps in `recv` otherwise.
+pub fn save_list_cache(dir: &std::path::Path, uri: &str, rows: Rows) {
+    use std::sync::{OnceLock, mpsc};
+    type Job = (std::path::PathBuf, String, Rows);
+    static TX: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let _ = std::thread::Builder::new().name("list-cache".into()).spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let batch: Vec<Job> = std::iter::once(first).chain(rx.try_iter()).collect();
+                for (i, (dir, uri, rows)) in batch.iter().enumerate() {
+                    if !batch[i + 1..].iter().any(|later| &later.1 == uri) {
+                        write_list_cache(dir, uri, rows);
+                    }
+                }
+            }
+        });
+        tx
+    });
+    if let Err(mpsc::SendError((dir, uri, rows))) = tx.send((dir.to_path_buf(), uri.to_string(), rows)) {
+        write_list_cache(&dir, &uri, &rows); // no thread: write it here
+    }
 }
 
 pub fn write_list_cache(dir: &std::path::Path, uri: &str, rows: &[Row]) {

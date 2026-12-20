@@ -31,7 +31,7 @@ use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event};
 use librespot_core::{Session, SessionConfig, cache::Cache};
 use tokio::{
     sync::{Mutex, mpsc},
-    time::{MissedTickBehavior, interval, timeout},
+    time::timeout,
 };
 
 use crate::{
@@ -758,8 +758,6 @@ async fn run(cfg: Config) -> i32 {
         }
     });
 
-    let mut tick = interval(Duration::from_secs(1));
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // When the last reconnect was tried (one try per 15 s at most).
     let mut reconnect_at: Option<std::time::Instant> = None;
     let mut dirty = true;
@@ -808,10 +806,16 @@ async fn run(cfg: Config) -> i32 {
                 }
                 let _ = term.draw(|f| ui::draw(f, &mut app));
                 restart_soloist(&mut app, opts, &cfg, &eng_tx, &mut eng_rx).await;
+            } else {
+                app.restart_at = None; // no Soloist to restart; a deadline left past would spin
             }
             dirty = true;
         }
         let deadline = [app.end_deadline(), app.restart_at, app.lyrics_deadline(), app.sleep_deadline()].into_iter().flatten().min();
+        // While playing, the clock moves just after the song's position crosses a second, so
+        // m:ss changes on time and never seems to skip one. Once a second, as before, and never
+        // sooner than 250 ms, so a position read just before a second can't make it spin.
+        let tick_at = app.playing.then(|| std::time::Instant::now() + Duration::from_millis((1005 - app.position_ms() as u64 % 1000).max(250)));
         tokio::select! {
             _ = async {
                 match deadline {
@@ -833,7 +837,12 @@ async fn run(cfg: Config) -> i32 {
             Some(ev) = eng_rx.recv() => dirty |= app.on_engine(ev),
             Some(msg) = rx.recv() => { app.on_msg(msg); dirty = true; }
             Some(cmd) = remote_rx.recv() => { app.on_remote(cmd); dirty = true; }
-            _ = tick.tick(), if app.playing => {
+            _ = async {
+                match tick_at {
+                    Some(t) => tokio::time::sleep_until(t.into()).await,
+                    None => std::future::pending().await,
+                }
+            }, if tick_at.is_some() => {
                 app.check_resume();
                 app.note_play();
                 dirty = true;
