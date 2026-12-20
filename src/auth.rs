@@ -94,10 +94,9 @@ impl WebToken {
         let path = dir.join("webapi_refresh_token");
         let client = Self::client(client_id)?;
         let token = match fs::read_to_string(&path).ok().filter(|s| !s.trim().is_empty()) {
-            Some(rt) => match client.refresh_token_async(rt.trim()).await {
-                Ok(t) => t,
-                Err(_) => Self::interactive(&client)?,
-            },
+            // A failed refresh mustn't open a browser and block startup behind the splash:
+            // search falls back, and the next start tries again.
+            Some(rt) => client.refresh_token_async(rt.trim()).await.map_err(|e| format!("couldn't refresh the token: {e}"))?,
             None => Self::interactive(&client)?,
         };
         let me = WebToken {

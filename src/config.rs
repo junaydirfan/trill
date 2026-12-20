@@ -121,7 +121,9 @@ impl Config {
     /// and `normalise`) are ignored.
     fn apply(&mut self, text: &str) {
         for line in text.lines() {
-            let line = line.split('#').next().unwrap_or("").trim();
+            // a comment is a line starting with #, or " #" after a value; "Den #2" keeps its #
+            let line = line.trim();
+            let line = if line.starts_with('#') { "" } else { line.split(" #").next().unwrap_or("").trim() };
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim().trim_matches('"'));
             match k {

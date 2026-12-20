@@ -145,7 +145,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let vol = app.vol_open.then(|| draw_volume(f, app));
     let devices = app.devices_open.map(|sel| draw_devices(f, app, sel));
     app.popup_area = chooser.or(eq).or(vol).or(devices).unwrap_or_default();
-    let popups = [eq, chooser, vol, devices, app.help_open.then(|| draw_help(f, &app.remap))];
+    let popups = [eq, chooser, vol, devices, app.help_open.then(|| draw_help(f, &app.remap, &mut app.help_scroll))];
     // Terminal graphics (kitty placeholders in Ghostty at least) drop every image row that
     // anything else is drawn across, so a popup over the cover hides it whole instead.
     for (area, art) in [(art_area, &app.art), (info_img, &app.info_art)] {
@@ -166,7 +166,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             InputMode::Rename => format!(" Rename to: {}", app.input),
             InputMode::Create => format!(" New playlist: {}", app.input),
         };
-        let x = bottom.x + text.chars().count() as u16;
+        let x = bottom.x + Line::raw(text.as_str()).width() as u16; // columns, so CJK and emoji count double
         f.render_widget(Paragraph::new(text).fg(accent()), bottom);
         f.set_cursor_position((x.min(bottom.right().saturating_sub(1)), bottom.y));
     } else {
@@ -769,7 +769,7 @@ fn help_lines(groups: &[(&str, &[(&str, &str)])]) -> Vec<Line<'static>> {
 }
 
 /// `?`: all the keys in a centred pane, two columns when there's room.
-fn draw_help(f: &mut Frame, remap: &std::collections::HashMap<crossterm::event::KeyCode, crossterm::event::KeyCode>) -> Rect {
+fn draw_help(f: &mut Frame, remap: &std::collections::HashMap<crossterm::event::KeyCode, crossterm::event::KeyCode>, scroll: &mut u16) -> Rect {
     let area = f.area();
     let two = area.width >= 100;
     let (mut left, mut right) = if two { (help_lines(&HELP[..2]), help_lines(&HELP[2..])) } else { (help_lines(&HELP), Vec::new()) };
@@ -786,15 +786,23 @@ fn draw_help(f: &mut Frame, remap: &std::collections::HashMap<crossterm::event::
     let h = (left.len().max(right.len()) as u16 + 3).min(area.height.saturating_sub(2));
     let rect = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
     f.render_widget(Clear, rect);
-    let blk = block("Keys · any key closes", true);
+    let hidden = (left.len().max(right.len()) as u16).saturating_sub(h.saturating_sub(2));
+    *scroll = (*scroll).min(hidden);
+    let title = match (hidden, *scroll) {
+        (0, _) => "Keys · any key closes",
+        (_, s) if s < hidden => "Keys · ↓ more · any other key closes",
+        _ => "Keys · ↑ back · any other key closes",
+    };
+    let blk = block(title, true);
     let inner = blk.inner(rect);
     f.render_widget(blk, rect);
+    let at = (*scroll, 0);
     if two {
         let [l, r] = ratatui::layout::Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(inner);
-        f.render_widget(Paragraph::new(left), l);
-        f.render_widget(Paragraph::new(right), r);
+        f.render_widget(Paragraph::new(left).scroll(at), l);
+        f.render_widget(Paragraph::new(right).scroll(at), r);
     } else {
-        f.render_widget(Paragraph::new(left), inner);
+        f.render_widget(Paragraph::new(left).scroll(at), inner);
     }
     rect
 }
@@ -932,7 +940,7 @@ mod tests {
         for (w, h) in [(120, 40), (60, 45)] {
             let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
             let remap = [(crossterm::event::KeyCode::Right, crossterm::event::KeyCode::Enter)].into();
-            t.draw(|f| { super::draw_help(f, &remap); }).unwrap();
+            t.draw(|f| { super::draw_help(f, &remap, &mut 0); }).unwrap();
             let screen: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
             for (_, keys) in super::HELP {
                 for (_, what) in keys {
@@ -943,5 +951,17 @@ mod tests {
             let want = format!("acts as {}", crossterm::event::KeyCode::Enter);
             assert!(screen.contains(&want), "{w}x{h} is missing {want}");
         }
+    }
+
+    #[test]
+    fn help_scrolls_to_the_end_on_a_short_terminal() {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut scroll = u16::MAX;
+        t.draw(|f| { super::draw_help(f, &Default::default(), &mut scroll); }).unwrap();
+        let screen: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        let (_, keys) = super::HELP[super::HELP.len() - 1];
+        let last = keys[keys.len() - 1].1;
+        assert!(screen.contains(last), "scrolled to the end shows {last}");
+        assert!(scroll > 0 && scroll < 100, "kept in range: {scroll}");
     }
 }

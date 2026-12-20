@@ -160,7 +160,11 @@ impl AudioSettings {
         if let Some(d) = self.path.parent() {
             let _ = fs::create_dir_all(d);
         }
-        let _ = fs::write(&self.path, text);
+        // write and rename, so quitting mid-write can't lose every setting
+        let tmp = self.path.with_extension("tmp");
+        if fs::write(&tmp, text).is_ok() {
+            let _ = fs::rename(&tmp, &self.path);
+        }
     }
 
     pub fn preset_name(&self) -> &'static str {

@@ -257,9 +257,10 @@ pub async fn start_soloist(opts: &SoloistOpts, ev_tx: UnboundedSender<EngineEven
                     break p;
                 }
                 if Instant::now() > deadline {
+                    stop_process(pid); // not left running as a second "trill" device
                     return Err("Soloist didn't open its WebSocket in 20s; see ~/.cache/trill/soloist.log".into());
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await; // startup waits on this: check often
             };
             let host = fs::read_to_string(&addr_file)
                 .ok()
@@ -280,10 +281,15 @@ pub async fn start_soloist(opts: &SoloistOpts, ev_tx: UnboundedSender<EngineEven
     let ws = loop {
         match tokio_tungstenite::connect_async(url.as_str()).await {
             Ok((ws, _)) => break ws,
-            Err(e) if tries >= 30 => return Err(format!("can't connect to Soloist at {url}: {e}")),
+            Err(e) if tries >= 120 => {
+                if let Some(pid) = pid {
+                    stop_process(pid);
+                }
+                return Err(format!("can't connect to Soloist at {url}: {e}"));
+            }
             Err(_) => {
                 tries += 1;
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
     };
@@ -342,7 +348,7 @@ pub async fn start_soloist(opts: &SoloistOpts, ev_tx: UnboundedSender<EngineEven
     // before that are rejected ("command requires authentication").
     let deadline = Instant::now() + Duration::from_secs(10);
     while !logged_in.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(15)).await; // startup waits on this: check often
     }
 
     Ok(Engine { tx, pid })

@@ -192,9 +192,18 @@ async fn run(session: &Session, tx: &UnboundedSender<Msg>) -> Result<(), String>
             id = conn.next() => {
                 let Some(Ok(id)) = id else { return Ok(()) };
                 session.set_connection_id(&id);
-                let bytes = session.spclient().put_connect_state_request(&hello(session)).await.map_err(|e| e.to_string())?;
-                let c = Cluster::parse_from_bytes(&bytes).map_err(|e| e.to_string())?;
-                let _ = tx.send(Msg::Devices(State::from_cluster(&c)));
+                // After a suspend or a Wi-Fi drop the network may still be coming back: keep
+                // trying for a while rather than leave Connect frozen for the rest of the run.
+                for wait in [0, 2, 5, 10, 20, 40] {
+                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                    match join(session).await {
+                        Ok(c) => {
+                            let _ = tx.send(Msg::Devices(State::from_cluster(&c)));
+                            break;
+                        }
+                        Err(e) => log::warn!("Spotify Connect: joining: {e}"),
+                    }
+                }
             }
             u = cluster.next() => match u {
                 Some(Ok(u)) => { let _ = tx.send(Msg::Devices(State::from_cluster(&u.cluster))); }
@@ -203,6 +212,11 @@ async fn run(session: &Session, tx: &UnboundedSender<Msg>) -> Result<(), String>
             },
         }
     }
+}
+
+async fn join(session: &Session) -> Result<Cluster, String> {
+    let bytes = session.spclient().put_connect_state_request(&hello(session)).await.map_err(|e| e.to_string())?;
+    Cluster::parse_from_bytes(&bytes).map_err(|e| e.to_string())
 }
 
 /// The hidden controller device trill joins as.
