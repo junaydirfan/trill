@@ -55,6 +55,8 @@ pub enum Msg {
     PlaylistEdit { playlist: String, name: String, row: Row, add: bool, res: Result<(), String> },
     /// `N` / `D` on a playlist: renamed to `new_name`, or deleted when that's `None`.
     PlaylistMeta { uri: String, name: String, new_name: Option<String>, res: Result<(), String> },
+    /// `K` / `J` moved `title` in a playlist.
+    PlaylistMoved { title: String, res: Result<(), String> },
     /// `C`: the new playlist's uri.
     PlaylistCreated { name: String, res: Result<String, String> },
     /// Smart-shuffle recommendations for the playing list. `seq` is the `recs_gen` the fetch was started for; older answers are dropped.

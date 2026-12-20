@@ -453,11 +453,10 @@ impl App {
     }
 
     /// `K` / `J` in the queue: move the song up or down among the songs you queued, or (when
-    /// Spotify plays one of its lists) among the list's.
+    /// Spotify plays one of its lists) among the list's. In one of your playlists, move it there.
     pub(super) fn move_in_queue(&mut self, up: bool) {
         if self.view.uri != "trill:queue" {
-            self.status = "J and K move songs in the queue (c).".into();
-            return;
+            return self.move_in_playlist(up);
         }
         let Some(i) = self.view.state.selected() else { return };
         let moved = match self.queue_src.get(i).copied() {
@@ -477,6 +476,42 @@ impl App {
         }
         self.refresh_queue_view();
         self.view.state.select(Some(if up { i - 1 } else { i + 1 }));
+    }
+
+    /// `K` / `J` in one of your playlists, shown in its own order: move the song up or down.
+    fn move_in_playlist(&mut self, up: bool) {
+        let uri = self.view.uri.clone();
+        let Some(p) = self.side.iter().find(|s| s.uri == uri && s.kind == SideKind::Playlist) else {
+            self.status = "K and J move songs in the queue (c) and in your playlists.".into();
+            return;
+        };
+        if !p.editable {
+            self.status = format!("{} isn't yours to change.", p.name);
+            return;
+        }
+        if self.sort_for(&uri) != super::Sort::Original || !self.view.find.is_empty() || !self.cache.contains_key(&uri) {
+            self.status = "To move songs, show the playlist in its own order (o) and clear the find.".into();
+            return;
+        }
+        let Some(i) = self.view.state.selected() else { return };
+        let Some(j) = (if up { i.checked_sub(1) } else { Some(i + 1) }).filter(|&j| j < self.view.rows.len()) else { return };
+        // which copy of each song (a playlist can hold one twice)
+        let rows = &self.view.rows;
+        let at = |k: usize| (rows[k].uri.clone(), rows[..k].iter().filter(|r| r.uri == rows[k].uri).count());
+        let (song, by, title) = (at(i), at(j), rows[i].title.clone());
+        // the same swap in the cached list, which holds the songs trill hides too
+        self.edit_cached(&uri, |v| {
+            let find = |(u, n): &library::SongAt| v.iter().enumerate().filter(|(_, r)| &r.uri == u).nth(*n).map(|(k, _)| k);
+            if let (Some(a), Some(b)) = (find(&song), find(&by)) {
+                v.swap(a, b);
+            }
+        });
+        self.view.state.select(Some(j));
+        let (s, tx) = (self.session.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let res = library::playlist_move(&s, &uri, &song, &by, up).await;
+            let _ = tx.send(Msg::PlaylistMoved { title, res });
+        });
     }
 
     /// The first `D` on a song asks; a second within 4 s on the same song says yes.
@@ -952,6 +987,8 @@ impl App {
                     }
                 }
             }
+            Msg::PlaylistMoved { title, res: Ok(()) } => self.status = format!("Moved “{title}”"),
+            Msg::PlaylistMoved { title, res: Err(e) } => self.status = format!("Couldn't move “{title}”: {e} (R reloads the playlist)"),
             Msg::PlaylistCreated { name, res: Err(e) } => self.status = format!("Couldn't create {name}: {e}"),
             Msg::PlaylistCreated { name, res: Ok(uri) } => {
                 self.status = format!("Created {name}. A adds songs to it.");
