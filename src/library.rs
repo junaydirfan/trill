@@ -8,7 +8,7 @@ use http::{HeaderMap, HeaderValue, Method, header::CONTENT_TYPE};
 use librespot_core::{Error, Session, SpotifyId, error::ErrorKind};
 use librespot_protocol::playlist4_external::{
     Add, ChangeInfo, CreateListReply, Delta, Item, ItemAttributes, ListAttributes, ListAttributesPartialState, ListChanges,
-    ListUpdateRequest, Op, Rem, SelectedListContent, UpdateListAttributes, op::Kind,
+    ListUpdateRequest, Mov, Op, Rem, SelectedListContent, UpdateListAttributes, op::Kind,
 };
 use protobuf::{CodedInputStream, CodedOutputStream, EnumOrUnknown, Message, MessageField};
 use serde_json::Value;
@@ -311,6 +311,38 @@ pub async fn playlist_create(session: &Session, name: &str) -> Res<String> {
     Ok(uri)
 }
 
+/// A song in a playlist as trill shows it: its uri and which copy of it (a playlist can hold
+/// one song twice).
+pub type SongAt = (String, usize);
+
+/// Where moving `song` next to `by` (the song above it in trill when `up`, else below) goes in
+/// the playlist's own `items`, as Spotify's `Mov` counts: `to` is a place before the move.
+/// trill hides some songs (unplayable ones), so the playlist's indexes can differ from trill's.
+fn mov_indexes(items: &[&str], song: &SongAt, by: &SongAt, up: bool) -> Option<(usize, usize)> {
+    let at = |(uri, nth): &SongAt| items.iter().enumerate().filter(|(_, u)| *u == uri).nth(*nth).map(|(i, _)| i);
+    let (from, next_to) = (at(song)?, at(by)?);
+    Some((from, if up { next_to } else { next_to + 1 }))
+}
+
+/// Move `song` to just above (`up`) or below `by`, the song next to it in trill. The playlist
+/// is fetched first so the indexes are current (it may have changed on the phone), and moves
+/// go one at a time, so quick `K K K` presses each see the one before.
+pub async fn playlist_move(session: &Session, playlist: &str, song: &SongAt, by: &SongAt, up: bool) -> Res<()> {
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let list = fetch_playlist(session, playlist).await?;
+    let items: Vec<&str> = list.contents.as_ref().map(|c| c.items.iter().map(|it| it.uri()).collect()).unwrap_or_default();
+    let (from, to) = mov_indexes(&items, song, by, up).ok_or("the playlist changed; reload it with R")?;
+    let mut mov = Mov::new();
+    mov.set_from_index(from as i32);
+    mov.set_length(1);
+    mov.set_to_index(to as i32);
+    let mut op = Op::new();
+    op.kind = Some(EnumOrUnknown::new(Kind::MOV));
+    op.mov = MessageField::some(mov);
+    send_changes(session, &list_path(playlist), list.revision().to_vec(), op).await
+}
+
 async fn fetch_rootlist(session: &Session) -> Res<SelectedListContent> {
     let bytes = session.spclient().get_rootlist(0, Some(1000)).await.map_err(e)?;
     SelectedListContent::parse_from_bytes(&bytes).map_err(e)
@@ -411,6 +443,21 @@ pub async fn lyrics(session: &Session, track_uri: &str) -> Res<Option<Lyrics>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn moves_by_the_playlists_own_indexes() {
+        let at = |u: &str, n: usize| (u.to_string(), n);
+        // "x" is hidden in trill (unplayable); "a" is in the playlist twice
+        let items = ["a", "x", "b", "c", "a"];
+        // trill shows a b c a: moving b up goes above the first a, past the hidden x
+        assert_eq!(super::mov_indexes(&items, &at("b", 0), &at("a", 0), true), Some((2, 0)));
+        // moving b down goes below c (Mov's `to` counts places before the move)
+        assert_eq!(super::mov_indexes(&items, &at("b", 0), &at("c", 0), false), Some((2, 4)));
+        // the second copy of a, up above c
+        assert_eq!(super::mov_indexes(&items, &at("a", 1), &at("c", 0), true), Some((4, 3)));
+        // gone from the playlist meanwhile
+        assert_eq!(super::mov_indexes(&items, &at("d", 0), &at("a", 0), true), None);
+    }
+
     #[test]
     fn private_session_body_matches_the_desktop_app() {
         let hex = |b: Vec<u8>| b.iter().map(|x| format!("{x:02x}")).collect::<String>();

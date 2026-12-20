@@ -730,7 +730,7 @@ const HELP: [(&str, &[(&str, &str)]); 4] = [
         ("A", "add to / remove from a playlist"),
         ("D D", "remove from the playlist · queue"),
         ("C  N  D D", "playlist: new · rename · delete"),
-        ("K J", "move up / down in the queue"),
+        ("K J", "move up / down: playlist · queue"),
         ("y  Y", "copy link: highlighted · open list"),
         ("I", "private session ⊘ on / off (6 h)"),
         ("X", "not interested (For You, ✦ songs)"),
