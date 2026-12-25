@@ -37,6 +37,17 @@ fn is_newer(tag: &str) -> bool {
     parse(tag) > parse(env!("CARGO_PKG_VERSION"))
 }
 
+/// The SHA-256 a `.sha256` file (as `sha256sum` writes it) gives for a download.
+fn expected_sha256(sums: &str) -> Option<String> {
+    let hash = sums.split_whitespace().next()?.to_ascii_lowercase();
+    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash)
+}
+
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn tag_of(json: &[u8]) -> Option<String> {
     serde_json::from_slice::<Value>(json).ok()?["tag_name"].as_str().map(String::from)
 }
@@ -86,7 +97,12 @@ pub fn run(cache: &Path) -> i32 {
     let staging = cache.join("update");
     let url = format!("https://github.com/junaydirfan/trill/releases/download/{tag}/{asset}");
     println!("Updating trill {have} → {tag}…");
-    let Some(new) = crate::fetch_and_unpack(&url, &staging).map_err(|e| eprintln!("{e}")).ok().and_then(|()| crate::walk_find(&staging, EXE)) else {
+    // CI publishes each file's SHA-256 next to it; a download that doesn't match is never used.
+    let Some(want) = crate::fetch_text(&format!("{url}.sha256")).as_deref().and_then(expected_sha256) else {
+        eprintln!("Couldn't get the release's checksum; left trill as it is.");
+        return 1;
+    };
+    let Some(new) = crate::fetch_and_unpack(&url, &staging, Some(&want)).map_err(|e| eprintln!("{e}")).ok().and_then(|()| crate::walk_find(&staging, EXE)) else {
         return 1;
     };
 
@@ -142,5 +158,15 @@ mod tests {
         assert!(is_newer("v999.0.0"));
         assert!(!is_newer(concat!("v", env!("CARGO_PKG_VERSION"))));
         assert_eq!(tag_of(br#"{"tag_name":"v0.3.0","name":"x"}"#).as_deref(), Some("v0.3.0"));
+    }
+
+    #[test]
+    fn checks_downloads_against_the_published_sha256() {
+        // sha256("abc"), as `sha256sum` prints it
+        let line = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  trill-linux-x86_64.tar.gz\n";
+        assert_eq!(expected_sha256(line).as_deref(), Some(sha256_hex(b"abc").as_str()));
+        assert_ne!(expected_sha256(line).as_deref(), Some(sha256_hex(b"abd").as_str()));
+        assert_eq!(expected_sha256("not a hash  file"), None);
+        assert_eq!(expected_sha256(""), None);
     }
 }

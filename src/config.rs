@@ -79,8 +79,8 @@ fn xdg(var: &str, fallback: &str) -> PathBuf {
     // trill was called cachify: carry its login, Soloist pairing and settings over once.
     // shortcut: drop this migration once old installs are gone.
     let old = base.join("cachify");
-    if !dir.exists() && old.is_dir() {
-        let _ = fs::rename(&old, &dir);
+    if !dir.exists() && old.is_dir() && fs::rename(&old, &dir).is_ok() {
+        eprintln!("trill used to be called cachify: moved {} to {}", old.display(), dir.display());
     }
     dir
 }

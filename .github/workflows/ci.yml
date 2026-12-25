@@ -63,6 +63,8 @@ jobs:
           else
             tar -czf "${{ matrix.asset }}" -C target/release trill
           fi
+          # trill --update refuses a download that doesn't match this
+          if command -v sha256sum >/dev/null; then sha256sum "${{ matrix.asset }}"; else shasum -a 256 "${{ matrix.asset }}"; fi > "${{ matrix.asset }}.sha256"
 
       - name: Upload to the release
         if: needs.version.outputs.tag != ''
@@ -73,7 +75,8 @@ jobs:
         run: |
           # whichever job gets here first creates the release (and its tag); the others just upload
           gh release create "$TAG" --target "$GITHUB_SHA" --generate-notes 2>/dev/null || true
-          gh release upload "$TAG" "${{ matrix.asset }}" --clobber
+          # no --clobber: a file already on the release is never replaced
+          gh release upload "$TAG" "${{ matrix.asset }}" "${{ matrix.asset }}.sha256"
 
   # After a release's builds are uploaded: publish to crates.io and point the Homebrew formula at the new macOS build.
   crates:

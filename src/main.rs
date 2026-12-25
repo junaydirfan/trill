@@ -193,7 +193,9 @@ fn update_soloist(cfg: &Config) -> i32 {
     let dir = cfg.soloist_install_dir();
     let staging = dir.join("staging");
     println!("Downloading Soloist from Spotify ({SOLOIST_URL})…");
-    if let Err(e) = fetch_and_unpack(SOLOIST_URL, &staging) {
+    // Spotify publishes no checksum for Soloist and replaces this file when it updates it, so the
+    // download is pinned to HTTPS from Spotify's own build server instead.
+    if let Err(e) = fetch_and_unpack(SOLOIST_URL, &staging, None) {
         eprintln!("{e}");
         return 1;
     }
@@ -214,15 +216,38 @@ fn update_soloist(cfg: &Config) -> i32 {
     0
 }
 
-/// Download `url` into `staging` (emptied first) and unpack it there.
-pub(crate) fn fetch_and_unpack(url: &str, staging: &std::path::Path) -> Result<(), String> {
+/// curl that only speaks HTTPS (TLS 1.2+), redirects included.
+fn curl() -> Command {
+    let mut c = Command::new("curl");
+    c.args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "-fL"]);
+    c
+}
+
+/// Download `url` into `staging` (emptied first) and unpack it there. With `sha256`, the
+/// download must have that SHA-256 or nothing is unpacked.
+pub(crate) fn fetch_and_unpack(url: &str, staging: &std::path::Path, sha256: Option<&str>) -> Result<(), String> {
     let _ = fs::remove_dir_all(staging);
     fs::create_dir_all(staging).map_err(|e| format!("{}: {e}", staging.display()))?;
     let archive = staging.join(url.rsplit('/').next().unwrap_or("download"));
-    let ok = Command::new("curl").args(["-fL", "--progress-bar", "-o"]).arg(&archive).arg(url).status().is_ok_and(|s| s.success())
-        // tar detects gzip or zip itself (GNU tar, macOS bsdtar and Windows' tar.exe alike)
-        && Command::new("tar").arg("-xf").arg(&archive).arg("-C").arg(staging).status().is_ok_and(|s| s.success());
-    if ok { Ok(()) } else { Err(format!("Download or extract of {url} failed.")) }
+    if !curl().args(["--progress-bar", "-o"]).arg(&archive).arg(url).status().is_ok_and(|s| s.success()) {
+        return Err(format!("Download of {url} failed."));
+    }
+    if let Some(want) = sha256 {
+        let data = fs::read(&archive).map_err(|e| format!("{}: {e}", archive.display()))?;
+        if update::sha256_hex(&data) != want {
+            let _ = fs::remove_dir_all(staging);
+            return Err(format!("{url} doesn't match the release's checksum; nothing was changed."));
+        }
+    }
+    // tar detects gzip or zip itself (GNU tar, macOS bsdtar and Windows' tar.exe alike)
+    let ok = Command::new("tar").arg("-xf").arg(&archive).arg("-C").arg(staging).status().is_ok_and(|s| s.success());
+    if ok { Ok(()) } else { Err(format!("Extract of {url} failed.")) }
+}
+
+/// The text `url` serves, over HTTPS only.
+pub(crate) fn fetch_text(url: &str) -> Option<String> {
+    let out = curl().arg("-sS").arg(url).output().ok().filter(|o| o.status.success())?;
+    String::from_utf8(out.stdout).ok()
 }
 
 pub(crate) fn walk_find(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
