@@ -3145,7 +3145,7 @@ dependencies = [
 
 [[package]]
 name = "trill"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "block2",
  "bytes",
@@ -3176,6 +3176,7 @@ dependencies = [
  "ratatui-image",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tokio-native-tls",
  "tokio-tungstenite",
